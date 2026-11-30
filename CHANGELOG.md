@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.6 — 2026-11-30
+
+- **Candidate Paging and Navigation Enhancements**: Added comprehensive support for Fcitx 5 global paging and cursor movement shortcuts, including `,` / `.`, `-` / `=`, `PageDown` / `PageUp`, and Arrow keys. Idle punctuation and navigation pass through natively with zero regression.
+- **Dynamic Candidate Expansion Beyond 53 Items**: Added `M <count>` command and `expandCandidates()` in `keyboard.cpp` to dynamically fetch subsequent batches from official Doubao engine via Wine RPC, breaking the initial 53 candidate truncation. Raised cursor navigation limit from 64 to 512.
+- **Segmented Candidate Selection and Self-Learning**: Resolved issue where rare compound phrases (e.g. `yaoshi` -> `遥视`) had component single characters buried on later pages without paging support, enabling segmented character selection and triggering official lexicon frequency self-learning.
+
 ## 0.9.5 — 2026-11-14
 
 - **Keystroke path pinned out of swap (`MemorySwapMax=0`)**: On zram hosts the kernel treated the idle-looking Wine engine as a swap candidate — observed 470MB swap peak on `doubao-keyboard.service`, with `ImeService.exe` alone holding ~271MB in zram. Every keypress then paid a decompress round-trip, which is the typing-lag users felt. All generated `doubao-*.service` units now set `MemorySwapMax=0` so the engine, broker and host can never be paged out; swappiness stays at the vendor default because 150 is already correct for zram-backed swap.

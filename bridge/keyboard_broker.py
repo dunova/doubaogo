@@ -88,6 +88,27 @@ def load_phrases():
     return _cached_phrases
 
 current_injected_phrase = None
+current_injected_offset = 0
+
+def apply_custom_phrase(payload):
+    global current_injected_phrase, current_injected_offset
+    preedit_norm = payload.get('preedit', '').replace("'", "").replace(" ", "").lower()
+    phrases = load_phrases()
+    if preedit_norm in phrases:
+        phrase = phrases[preedit_norm]
+        cands = payload.get('candidates', '')
+        cand_list = [c for c in cands.split('\n') if c]
+        was_present = phrase in cand_list
+        if was_present:
+            cand_list.remove(phrase)
+        cand_list.insert(0, phrase)
+        payload['candidates'] = '\n'.join(cand_list) + '\n'
+        current_injected_phrase = phrase
+        current_injected_offset = 0 if was_present else 1
+    else:
+        current_injected_phrase = None
+        current_injected_offset = 0
+    return payload
 
 try:
     if not response(30).get('ready'):raise RuntimeError('Keyboard not ready')
@@ -117,9 +138,10 @@ try:
             except (UnicodeDecodeError,TimeoutError,ConnectionError):
                 continue
             import re
-            if not re.fullmatch(r'(F|R|K (?:[0-9]{1,5}) [01]|S (?:[0-9]{1,2}))',text):continue
+            if not re.fullmatch(r'(F|R|K (?:[0-9]{1,5}) [01]|[SM] (?:[0-9]{1,3}))',text):continue
             if text == 'F' or text == 'R':
                 current_injected_phrase = None
+                current_injected_offset = 0
                 payload = transact(text)
             elif text.startswith('S '):
                 idx = int(text.split()[1])
@@ -127,29 +149,22 @@ try:
                     if idx == 0:
                         chosen = current_injected_phrase
                         current_injected_phrase = None
+                        current_injected_offset = 0
                         transact('R')
                         payload = {'result': 0, 'cursor': 0, 'selected': 0, 'has_prev': 0, 'has_next': 0,
                                    'preedit': '', 'candidates': '', 'commit': chosen}
                     else:
                         current_injected_phrase = None
+                        current_injected_offset = 0
                         payload = transact(f'S {idx - 1}')
                 else:
                     payload = transact(text)
+            elif text.startswith('M '):
+                idx = int(text.split()[1])
+                target = max(0, idx - current_injected_offset)
+                payload = apply_custom_phrase(transact(f'M {target}'))
             else:
-                payload = transact(text)
-                preedit_norm = payload.get('preedit', '').replace("'", "").replace(" ", "").lower()
-                phrases = load_phrases()
-                if preedit_norm in phrases:
-                    phrase = phrases[preedit_norm]
-                    cands = payload.get('candidates', '')
-                    cand_list = [c for c in cands.split('\n') if c]
-                    if phrase in cand_list:
-                        cand_list.remove(phrase)
-                    cand_list.insert(0, phrase)
-                    payload['candidates'] = '\n'.join(cand_list) + '\n'
-                    current_injected_phrase = phrase
-                else:
-                    current_injected_phrase = None
+                payload = apply_custom_phrase(transact(text))
             try:client.sendall((json.dumps(payload,ensure_ascii=False)+'\n').encode())
             except (BrokenPipeError,ConnectionResetError):
                 # A timed-out frontend must never receive a stale commit later.

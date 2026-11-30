@@ -76,3 +76,4 @@ patches/fcitx5-vinput/0001-feat-dictation.patch
 patches/fcitx5-vinput/0002-fix-dictation.patch
 patches/fcitx5-vinput/README.md
 docs/releases/0.9.5.md
+docs/releases/0.9.6.md

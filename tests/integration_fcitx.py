@@ -147,6 +147,20 @@ def sequence():
         for char in 'nihao':key(ord(char));yield 100
         key(32);yield 200
         check('keyboard recovers after focus reset',fields[0].get_text()=='你好')
+        fields[0].set_text('')
+        for char in 'yaoshi':key(ord(char));yield 50
+        key(ord('.'));yield 50;key(ord('.'));yield 50;key(ord('.'));yield 50;key(ord(','));yield 50
+        key(ord('7'));yield 100
+        key(0xff56);yield 50;key(ord('8'));yield 100
+        check('period/comma/PageDown paging selects partial phrase',fields[0].get_text()=='遥视')
+        fields[0].set_text('')
+        for char in 'yaoshi':key(ord(char));yield 50
+        for _ in range(7):key(ord('.'));yield 50
+        key(ord('3'));yield 100
+        check('candidate expansion beyond 53 items works',fields[0].get_text()=='扩12')
+        fields[0].set_text('')
+        for char in 'nihao':key(ord(char));yield 100
+        key(32);yield 200
     subprocess.run(['fcitx5-remote','-s','keyboard-us'],check=True);yield 250
     token=voice('Begin');check('focused field gets ticket',bool(token))
     other=Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],

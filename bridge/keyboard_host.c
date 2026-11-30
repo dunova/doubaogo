@@ -36,6 +36,15 @@ static void snapshot(void){
     candidate_size=getcands(endpoint,candidates,sizeof(candidates),&selected,&previous,&next);
     getcommit(endpoint,commit,sizeof(commit));
 }
+static int move_selection(unsigned target){
+    snapshot();
+    int attempts=0;
+    while(selected!=(int)target&&attempts++<512){
+        int old=selected;key(selected<(int)target?VK_DOWN:VK_UP);snapshot();
+        if(selected==old)break;
+    }
+    return selected==(int)target?0:-2;
+}
 static void report(int result){
     wsprintfA(number,"{\"result\":%d,\"cursor\":%d,\"selected\":%d,\"has_prev\":%d,\"has_next\":%d,\"preedit\":",result,cursor,selected,previous,next);
     write(number);quoted(preedit);write(",\"candidates\":");quoted(candidates);write(",\"commit\":");quoted(commit);write("}\n");
@@ -78,13 +87,11 @@ void mainCRTStartup(void){
             unsigned vk=parse(&p),release=parse(&p);
             result=release?up(endpoint,vk):key(vk);
         }else if(line[0]=='S'){
-            unsigned target=parse(&p);snapshot();
-            int attempts=0;
-            while(selected!=(int)target&&attempts++<64){
-                int old=selected;key(selected<(int)target?VK_DOWN:VK_UP);snapshot();
-                if(selected==old)break;
-            }
-            result=selected==(int)target?key(VK_SPACE):-2;
+            unsigned target=parse(&p);
+            result=move_selection(target)==0?key(VK_SPACE):-2;
+        }else if(line[0]=='M'){
+            unsigned target=parse(&p);
+            result=move_selection(target)==0?1:-2;
         }else if(line[0]=='Q'){out(endpoint);ExitProcess(0);}
         else result=-3;
         snapshot();report(result);

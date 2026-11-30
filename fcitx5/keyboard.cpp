@@ -2,6 +2,7 @@
 #include <fcitx/addonmanager.h>
 #include <fcitx/action.h>
 #include <fcitx/candidatelist.h>
+#include <fcitx/globalconfig.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
@@ -25,7 +26,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-struct Reply { int result=0, cursor=0, selected=0; std::string preedit, commit; std::vector<std::string> candidates; };
+struct Reply { int result=0, cursor=0, selected=0, hasNext=0; std::string preedit, commit; std::vector<std::string> candidates; };
 
 static Reply request(const std::string &command) {
     const char *configured=std::getenv("DOUBAO_KEYBOARD_SOCKET"), *runtime=std::getenv("XDG_RUNTIME_DIR");
@@ -37,7 +38,7 @@ static Reply request(const std::string &command) {
     int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if(fd<0)throw std::runtime_error("Cannot create socket");
     struct Close{int fd;~Close(){close(fd);}} closer{fd};
-    auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
     auto wait=[&](short events){
         auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
         pollfd p{fd,events,0};
@@ -68,6 +69,7 @@ static Reply request(const std::string &command) {
     auto string=[&](const char *name){auto v=value(name);if(!v||!json_object_is_type(v,json_type_string))throw std::runtime_error("Invalid text");
         std::string s=json_object_get_string(v);if(!fcitx::utf8::validate(s))throw std::runtime_error("Invalid UTF-8");return s;};
     Reply r;r.result=json_object_get_int(value("result"));r.cursor=json_object_get_int(value("cursor"));r.selected=json_object_get_int(value("selected"));
+    if(auto v=value("has_next"))r.hasNext=json_object_get_int(v);
     r.preedit=string("preedit");r.commit=string("commit");
     std::istringstream lines(string("candidates"));std::string candidate;
     while(std::getline(lines,candidate))if(!candidate.empty())r.candidates.push_back(candidate);
@@ -161,17 +163,49 @@ public:
                 event.filterAndAccept();
                 return;
             }
-            if(sym==FcitxKey_equal||sym==FcitxKey_minus){
-                auto *pages=candidates->toPageable();
-                if(pages){if(sym==FcitxKey_equal)pages->next();else pages->prev();
+            bool noMod=!event.key().states().testAny(
+                fcitx::KeyStates(fcitx::KeyState::Ctrl)|fcitx::KeyState::Alt|
+                fcitx::KeyState::Super|fcitx::KeyState::Super2|fcitx::KeyState::Shift);
+            bool isNextPage=event.key().checkKeyList(instance_->globalConfig().defaultNextPage())||
+                (noMod&&(sym==FcitxKey_equal||sym==FcitxKey_period||
+                         sym==FcitxKey_Page_Down||sym==FcitxKey_KP_Page_Down));
+            bool isPrevPage=event.key().checkKeyList(instance_->globalConfig().defaultPrevPage())||
+                (noMod&&(sym==FcitxKey_minus||sym==FcitxKey_comma||
+                         sym==FcitxKey_Page_Up||sym==FcitxKey_KP_Page_Up));
+            if(isNextPage||isPrevPage){
+                if(auto *pages=candidates->toPageable()){
+                    if(isNextPage){
+                        if(hasMoreCandidates_&&pages->currentPage()+2>=pages->totalPages())
+                            expandCandidates(candidates.get());
+                        if(pages->hasNext())pages->next();
+                    }else if(pages->hasPrev()){
+                        pages->prev();
+                    }
                     consumedKeys_.insert(keycode);
-                    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);event.filterAndAccept();return;}
+                    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+                    event.filterAndAccept();
+                    return;
+                }
             }
-            if(sym==FcitxKey_Down||sym==FcitxKey_Up){
-                auto *cursor=candidates->toCursorMovable();
-                if(cursor){if(sym==FcitxKey_Down)cursor->nextCandidate();else cursor->prevCandidate();
+            bool isNextCand=event.key().checkKeyList(instance_->globalConfig().defaultNextCandidate())||
+                (noMod&&(sym==FcitxKey_Down||sym==FcitxKey_Right));
+            bool isPrevCand=event.key().checkKeyList(instance_->globalConfig().defaultPrevCandidate())||
+                (noMod&&(sym==FcitxKey_Up||sym==FcitxKey_Left));
+            if(isNextCand||isPrevCand){
+                if(auto *cursor=candidates->toCursorMovable()){
+                    if(isNextCand){
+                        auto *pages=candidates->toPageable();
+                        if(hasMoreCandidates_&&pages&&pages->currentPage()+2>=pages->totalPages())
+                            expandCandidates(candidates.get());
+                        cursor->nextCandidate();
+                    }else{
+                        cursor->prevCandidate();
+                    }
                     consumedKeys_.insert(keycode);
-                    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);event.filterAndAccept();return;}
+                    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+                    event.filterAndAccept();
+                    return;
+                }
             }
         }
 
@@ -252,15 +286,31 @@ private:
     static bool sensitive(fcitx::InputContext *ic){return !ic||ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive);}
     void clear(fcitx::InputContext *ic){
         generation_++;
+        hasMoreCandidates_=false;
         currentPreedit_.clear();
         consumedKeys_.clear();
         ic->inputPanel().reset();
         ic->updatePreedit();
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
+    void expandCandidates(fcitx::CandidateList *candidates){
+        auto *mod=candidates?candidates->toModifiable():nullptr;
+        if(!mod||!hasMoreCandidates_)return;
+        int existing=mod->totalSize();
+        if(existing<=0)return;
+        try{
+            auto reply=request("M "+std::to_string(existing));
+            for(size_t i=size_t(existing);i<reply.candidates.size();i++)
+                mod->append(std::make_unique<Word>(this,int(i),generation_,reply.candidates[i]));
+            hasMoreCandidates_=reply.hasNext!=0&&int(reply.candidates.size())>existing;
+        }catch(const std::exception &){
+            hasMoreCandidates_=false;
+        }
+    }
     bool transact(fcitx::InputContext *ic,const std::string &command){
         try{
             auto reply=request(command);generation_++;
+            hasMoreCandidates_=reply.hasNext!=0;
             currentPreedit_=reply.preedit;
             auto &panel=ic->inputPanel();panel.reset();
             if(!reply.commit.empty()&&ic->hasFocus())ic->commitString(reply.commit);
@@ -301,6 +351,7 @@ private:
     fcitx::ScopedConnection settingsConnection_;
     fcitx::TrackableObjectReference<fcitx::InputContext> target_;
     unsigned generation_=0;
+    bool hasMoreCandidates_=false;
     std::unordered_set<unsigned> consumedKeys_;
     std::string currentPreedit_;
     std::chrono::steady_clock::time_point lastStartAttempt_{};
