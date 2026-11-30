@@ -8,7 +8,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v0.9.0-blue.svg)](https://github.com/dunova/doubaogo/releases)
+[![Release](https://img.shields.io/badge/release-v0.9.6-blue.svg)](https://github.com/dunova/doubaogo/releases)
 [![Fcitx 5](https://img.shields.io/badge/Fcitx-5.1+-green.svg)](https://fcitx-im.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-orange.svg)]()
 [![Voice](https://img.shields.io/badge/Voice-Zero--Wine%20Native-brightgreen.svg)]()
