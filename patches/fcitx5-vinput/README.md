@@ -25,9 +25,9 @@
 
 **两条被否掉的做法，禁止重走**：
 
-1. **截断/折叠可见文字**（0.9.1：只留尾部 160 字、head…tail 折叠）——让说话人看不见
+1. **截断/折叠可见文字**（0.9.1：只留尾部 160 字、head…tail 折叠）：让说话人看不见
    自己说了什么，不可接受。
-2. **完全不创建组合区、只逐句 `commitString`**（0.9.3）——虽然不崩，但说话过程中屏幕上
+2. **完全不创建组合区、只逐句 `commitString`**（0.9.3）：虽然不崩，但说话过程中屏幕上
    什么都不出现，要等整句落定才一次性冒出来，等于实时反馈被拿掉了，同样不可接受
    （用户明确否决，0.9.4 已回退）。
 
@@ -59,9 +59,6 @@ TMPDIR=~/.cache/vinput-build-tmp make -C build-gcc -j"$(nproc)"
 脚本、文档）为 MIT。两者不混合编译，也不互相链接：补丁只作用于上游源码树。
 分发二进制时需同时满足 GPL-3.0 的相应义务。
 
-## 与 `fcitx5/voice.cpp` 的关系
+## 架构收敛说明（v1.0.0）
 
-本仓库自带的 `doubaovoice` 插件也有同一类修复（见
-`docs/20261112_doubao_voice_long_dictation_slate_crash_fix.md`）。两条链路目前并存：
-实际在跑的语音由 fcitx5-vinput + `doubaoime` 适配器完成，`doubaovoice` 在旁待命。
-两处修复独立，互不依赖。
+自 `1.0.0` 起，已移除早期内置的独立 `fcitx5/voice.cpp` 实验模块；语音采集与文本提交统一由本补丁序列赋能的 `fcitx5-vinput` 与 `voice/` 原生适配器以及 `overlay/doubao-voice-overlay.c` 原生底部悬浮窗协同完成。

@@ -1,36 +1,25 @@
-# Scope and attribution
+# Third-Party Notices & License Boundaries
 
-The MIT license covers this repository's bridge, tools and documentation. It
-does not license Doubao's proprietary engine, dictionaries, settings application,
-trademarks, cloud services or independently installed dependencies.
+The [MIT License](LICENSE) covers DoubaoGO's own bridge, Fcitx 5 keyboard addon, Wayland voice overlay, voice streaming/organization adapters, ClassicUI themes, scripts, tests, and documentation.
 
-This is an unofficial interoperability experiment. It is not affiliated with or
-endorsed by ByteDance or Doubao. Users supply their own official installer.
+This project is an independent, unofficial Linux interoperability effort. It is not affiliated with, sponsored by, or endorsed by ByteDance or Doubao. Users must supply their own official DoubaoIME Windows installer; no proprietary ByteDance binaries, dictionaries, models, or credentials are distributed in this repository.
 
-| Dependency / reference | Use | Distribution in this source release |
+## Component & Dependency Matrix
+
+| Dependency / Upstream | Role | License / Distribution in This Repo |
 |---|---|---|
-| [Fcitx 5](https://github.com/fcitx/fcitx5) | Native input method and D-Bus module APIs | Not bundled; linked against the user's installation |
-| [Wine](https://gitlab.winehq.org/wine/wine) | Runs the Windows keyboard engine | Not bundled |
-| [Wine Mono](https://github.com/wine-mono/wine-mono/releases/tag/wine-mono-11.3.0) | Optional official settings UI | Not bundled |
-| [Noto CJK](https://github.com/notofonts/noto-cjk) | Optional CJK font for settings | Not bundled; no Microsoft fonts included or required by setup |
-| [MinGW-w64](https://www.mingw-w64.org/) | Builds the Windows RPC helper | Not bundled |
-| [innoextract_win](https://github.com/UserUnknownFactor/innoextract_win/tree/e561d8cb6004776eecb3184c0d56b3534a0c7e15) | Extracts the Inno Setup 6.7 installer on Linux | Not bundled |
-| [rime-winime](https://github.com/xdqi/rime-winime/tree/641ea31c2e8966bdd040fb459d2d2607005fd04c) | Architectural reference for Windows engine bridging | No source copied; this project uses Doubao RPC instead of IMM |
-| [vinput-registry Doubao streaming adapter](https://github.com/xifan2333/vinput-registry/tree/38e203e328118e5575722d2d4dd74dd736b6c8d8/resources/providers/doubaoime/streaming) | Optional external ASR adapter | No adapter source, credentials or protocol implementation bundled |
-| [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput/tree/5808fd0) | Optional dictation front-end (audio capture, streaming ASR, inline composition region) | Source not bundled. `patches/fcitx5-vinput/` carries our delta against upstream `5808fd0`, GPL-3.0 |
+| [Fcitx 5](https://github.com/fcitx/fcitx5) | Input method framework and ClassicUI theme engine | LGPL-2.1+; not bundled, linked dynamically against system install |
+| [json-c](https://github.com/json-c/json-c) | JSON parsing in `fcitx5/keyboard.cpp` | MIT; not bundled, linked dynamically |
+| [GTK 4](https://www.gtk.org/) & [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) | Native Wayland bottom voice capsule (`overlay/doubao-voice-overlay.c`) | LGPL-2.1+ / MIT; not bundled, linked dynamically |
+| [Opus (`libopus`)](https://opus-codec.org/) & [OpenSSL (`libcrypto`)](https://www.openssl.org/) | Real-time 16 kHz Opus encoding and EVP encryption in `voice/` | BSD-3-Clause / Apache-2.0; not bundled, loaded dynamically via `ctypes` |
+| [Wine](https://gitlab.winehq.org/wine/wine) | Runs the isolated Windows keyboard engine | LGPL-2.1+; not bundled |
+| [Wine Mono 11.3.0](https://github.com/wine-mono/wine-mono/releases/tag/wine-mono-11.3.0) | Optional runtime for the official settings window | MIT / GPL / LGPL; not bundled |
+| [Noto CJK](https://github.com/notofonts/noto-cjk) | Optional CJK font for the settings window | SIL OFL 1.1; not bundled |
+| [MinGW-w64](https://www.mingw-w64.org/) | Cross-compiles `bridge/keyboard_host.c` to `keyboard-host.exe` | ZPL-2.1 / Public Domain; not bundled |
+| [innoextract_win](https://github.com/UserUnknownFactor/innoextract_win/tree/e561d8cb6004776eecb3184c0d56b3534a0c7e15) | Extracts official Inno Setup 6.7 installers on Linux | Zlib; not bundled |
+| [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput/tree/5808fd0) | Upstream voice dictation daemon and Fcitx 5 module | **GPL-3.0**; upstream source not bundled. `patches/fcitx5-vinput/` carries our patch delta against commit `5808fd0` under **GPL-3.0** |
+| [rime-winime](https://github.com/xdqi/rime-winime/tree/641ea31c2e8966bdd040fb459d2d2607005fd04c) | Architectural inspiration for bridging Windows IMEs | Reference only; zero source copied (DoubaoGO bridges `rpc.dll`, not IMM) |
 
-The optional ASR adapter's separate redistribution permission has not been
-confirmed. This release only includes our launcher for an adapter supplied by
-the user; its code is not relicensed under MIT. The ASR protocol research and
-adapter implementation belong to their upstream contributors.
+## GPL-3.0 Isolation Note
 
-The patch files under `patches/fcitx5-vinput/` are derived from GPL-3.0 code and
-are provided under GPL-3.0. They are not combined with, linked against, or
-relicensed under this repository's MIT grant; they only modify the upstream
-source tree at build time. Distributing binaries built from that tree carries the
-corresponding GPL-3.0 obligations.
-
-Other runtime/build dependencies (Python, PyGObject, GTK, json-c, Xvfb, libopus,
-PulseAudio client tools and system libraries) retain their respective licenses.
-If producing binary packages, assess and preserve those dependencies' notices
-separately; this repository currently distributes source only.
+Patch files under `patches/fcitx5-vinput/` are derived from GPL-3.0 code and are provided exclusively under **GPL-3.0**. They are applied to an external `fcitx5-vinput` checkout at build time and are never compiled into or linked with the MIT-licensed components of this repository. Anyone distributing binaries compiled from a patched `fcitx5-vinput` tree must satisfy GPL-3.0 obligations for those binaries.

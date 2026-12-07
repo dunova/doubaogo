@@ -1,19 +1,49 @@
-# Contributing
+# Contributing to DoubaoGO
 
-Please include Linux distribution, Fcitx/Wine versions, official installer
-SHA-256, reproduction steps and expected versus actual behavior.
-Do not attach Wine prefixes, dictionaries, credentials, recordings, official
-binaries or unredacted engine logs.
+Thank you for helping improve DoubaoGO.
 
-Run the unit tests and build both Fcitx modules. Changes to the keyboard ABI
-also need the isolated keyboard/GTK tests; document the exact official version.
-Settings changes need merge/conflict tests and a private settings-window check.
+## Reporting Issues
 
-Keep desktop installation opt-in and reversible. Tests must use a private
-display, private D-Bus session and this checkout's exclusive Wine prefixes.
-Publishing is restricted to version tags after the reusable CI workflow passes.
-Do not add runtime downloads or cloud credentials to normal tests.
+When filing a bug report, please include:
+- Linux distribution, kernel version, and session type (Wayland compositor or X11)
+- Fcitx 5 and Wine versions
+- Official DoubaoIME installer version and SHA-256
+- Minimal reproduction steps plus expected versus actual behavior
 
-When adding distributable source files, update `RELEASE_FILES.txt` and run
-`python3 scripts/package.py --check`. New third-party code requires an explicit
-license and attribution review before it is included.
+**Privacy rule**: Attach only sanitized error summaries. Never attach `work/`, Wine prefixes, `credentials.json`, user dictionaries, personal recordings, official ByteDance binaries, or raw engine logs.
+
+## Development & Verification
+
+All desktop integration must remain opt-in, atomic, and cleanly reversible via `scripts/install.py`. Never write to user desktop paths during automated tests.
+
+Before opening a pull request, run:
+
+```bash
+# 1. Cross-compile Windows RPC host
+x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -Wno-cast-function-type -fno-tree-loop-distribute-patterns \
+  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe \
+  -lkernel32 -luser32 -ladvapi32
+
+# 2. Build native Fcitx 5 addon and Wayland voice overlay
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+
+# 3. Run unit tests and staged install verification
+pytest -q tests/
+python3 tests/integration_install.py
+
+# 4. Run isolated Fcitx 5 mock integration test
+python3 scripts/headless.py --prefix none -- dbus-run-session -- python3 tests/integration_fcitx.py --mock-engine
+```
+
+Changes touching `bridge/keyboard_host.c`, `bridge/keyboard_broker.py`, or `fcitx5/keyboard.cpp` should also pass the full headless keyboard test against pinned DoubaoIME `0.9.2.7`:
+
+```bash
+python3 scripts/headless.py --prefix keyboard -- python3 tests/integration_keyboard.py
+```
+
+## License Boundaries
+
+- Core repository contributions (`bridge/`, `fcitx5/`, `overlay/`, `voice/`, `themes/`, `scripts/`, `tests/`, docs) are contributed under the [MIT License](LICENSE).
+- Patches under `patches/fcitx5-vinput/` modify GPL-3.0 upstream code and remain under **GPL-3.0**. Keep them strictly isolated from MIT-licensed files.
+- Do not commit third-party proprietary binaries, copyrighted fonts, or unlicensed protocol code. Any new third-party dependency requires a corresponding entry in [THIRD_PARTY.md](THIRD_PARTY.md).

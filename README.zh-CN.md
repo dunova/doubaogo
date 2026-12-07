@@ -1,164 +1,206 @@
 <div align="center">
 
-<img src="docs/images/hero_banner.png" alt="DoubaoGO 题图橫幅" width="100%" />
+<img src="docs/images/hero.png" alt="DoubaoGO 横幅" width="100%" />
 
-# DoubaoGO (豆包GO)
+# DoubaoGO
 
-**新一代 Linux 豆包双擎输入法**
+**生产级 Linux Fcitx 5 输入法方案，将字节跳动官方豆包输入法 0.9.2.7 神经网络打字内核与零 Wine 原生 Wayland 流式语音听写、大模型智能整理融为一体。**
 
 [English](README.md) | **简体中文**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-blue.svg)](https://github.com/dunova/doubaogo/releases)
-[![Fcitx 5](https://img.shields.io/badge/Fcitx-5.1+-green.svg)](https://fcitx-im.org/)
-[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-orange.svg)]()
-[![Voice](https://img.shields.io/badge/Voice-Zero--Wine%20Native-brightgreen.svg)]()
-[![Engine](https://img.shields.io/badge/Engine-ByteDance%200.9.2.7%20ONNX-blueviolet.svg)]()
-[![License](https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-lightgrey.svg)](LICENSE)
+[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.0.0)
+[![Tests](https://img.shields.io/badge/Tests-21%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#测试与验证)
+[![Fcitx 5.1+](https://img.shields.io/badge/Fcitx-5.1+-10B981?style=flat-square)](https://fcitx-im.org/)
+[![Wayland / X11](https://img.shields.io/badge/Session-Wayland%20%7C%20X11-0EA5E9?style=flat-square)](docs/architecture.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
 
-*零 Wine 原生流式行内语音听写 · 豆包大模型智能润色 · 本地 ONNX 神经语义推理 · 135MB 多层级 Trie 词库 · 亚 10ms 极致跟手响应*
+[动态演示](#动态演示) · [核心特性](#核心特性) · [双平面架构](#架构总览) · [实测基准](#v100-实测性能基准) · [快速开始](#快速开始) · [快捷键](#快捷键一览) · [测试验证](#测试与验证) · [文档导航](#文档索引)
 
 </div>
 
 ---
 
-## 💡 项目概述
+## 动态演示
 
-**DoubaoGO (豆包GO)** 是专为 Linux 桌面（Wayland 与 X11）打造的现代化、生产级 Fcitx 5 输入法全栈解决方案。
-
-项目深度整合字节跳动官方 **DoubaoIME 0.9.2.7** 核心引擎与 Linux 原生桌面底层技术，提供毫秒级击键响应、本地 ONNX 神经网络上下文预测与实时云端热词加持。同时首创 **零 Wine 原生流式行内语音听写** 与豆包大语言模型秒级自动排版润色，彻底告别沉重的 Wine 语音子容器与全屏遮挡的悬浮候选黑条，带来与官方豆包及 macOS 原生听写一致的优雅体验。
-
----
-
-## 🌟 核心特性图文全景
-
-### 1. 🎙️ 零 Wine 原生流式行内语音听写与豆包大模型自动润色
-
-![零 Wine 原生流式行内语音听写](docs/images/voice_inline_typing.png)
-
-- **原生 `ClientPreedit` 行内流式打字**：语音草稿实时直接注入当前焦点的宿主应用输入框光标处（基于 Wayland `zwp_text_input_v3` 或 X11 IM 协议）。文本由宿主应用（如 Omawrite、VS Code、Chrome、Telegram）自带排版引擎**自然折行**排布，多行自适应。
-- **彻底根除全屏悬浮黑条**：告别跨越 4K 全屏的 3840px 独立黑长条与暴力的首尾截断（`MaxStreamingDisplayWidth`）。现代桌面应用内草稿自然排布，下带虚线提示，界面整洁清爽。
-- **无需手动按键，听写结束直接上屏**：彻底取缔语音结束时弹出的数字候选选单（`1` 或 `2` 手动选择）。说话结束停止录音后，豆包服务端大语言模型在 **~300ms** 内极速完成去口癖与智能润色并直接调用 `commitString()` 上屏，行云流水。
-- **智能口癖剔除与自动标点**：自动过滤口语助词（“嗯、啊、那个”、口吃重复），根据句意智能补全句读标点与成段排版，精准纠正同音错字。
-- **轻量原生音频管线**：纯 Python 逆向的官方 WebSocket 流式 ASR（`wss://frontier-audio-ime-ws.doubao.com`）直接采集 PipeWire / ALSA 音频流，内存常驻仅 ~20MB，零 Wine 开销，且彻底杜绝历史剪贴板污染漏洞。
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/voice_demo.gif" alt="原生 Wayland 语音听写与智能整理动态演示" width="100%" /><br />
+      <strong>零 Wine 原生语音听写</strong><br />
+      <sub>光标处 <code>ClientPreedit</code> 实时流式预览、底部 GTK4 Layer-Shell 声波胶囊、豆包大模型智能整理与 10 秒内 <code>Ctrl+Z</code> 一键恢复原文。</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/keyboard_demo.gif" alt="豆包 0.9.2.7 神经网络键盘输入与即时降权动态演示" width="100%" /><br />
+      <strong>豆包 0.9.2.7 神经网络键盘</strong><br />
+      <sub>中位数 3.22 ms 按键 RPC 响应、上下文语境同步、140 ms 异步云端候选刷新与 <code>Ctrl+Shift+1-9</code> 即时降权自学习。</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
-### 2. ⚡ 双核混合驱动键盘输入与本地 ONNX 语义预测
+## 核心特性
 
-![双核混合驱动键盘输入与本地 ONNX 语义预测](docs/images/keyboard_prediction.png)
+DoubaoGO 将**语音听写**与**键盘打字**解耦为两条清晰的独立管线，既完整保留字节跳动官方豆包引擎的识别与组词精度，又彻底规避 Wine 录音桥接、抢焦点和候选框错位问题。
 
-- **本地 ONNX 神经网络推理**：内置微软官方 `onnxruntime.dll` 与字节跳动量化轻量语言模型，击键时在本地毫秒级（约 10ms）完成上下文语义计算与候选词重排序，长句整句命中率惊人。
-- **135MB 深度多层级 Trie 词库**：集成官方完整的二进制 Trie 词库群，覆盖全领域专业词汇，支持个性化双向 bigram 学习与自定义短语扩展。
-- **毫秒级云端热词加持**：深度打通 `enableCloudCandidate: true`，通过高速 QUIC / HTTPS 协议异步连接字节跳动边缘云（`ime-gw3.oceancloudapi.com`），网络热词与最新流行语即敲即出。
-- **2.0 秒极速冷启动**：在 `keyboard-host.exe` 内部通过原生 Win32 `RegSetValueExW` 瞬时写入版本注册表，废除缓慢的外部 `wine reg add` 子进程，冷启动耗时缩短至 **2.0 秒**，峰值启动内存从 1.2GB 骤降至 **400MB**。
-- **工业级按键对称状态机**：建立按键对称状态跟踪与空闲保护机制，彻底根除退格键卡死与文本狂删风暴；普通按键释放（KeyUp）采用 0 微秒非阻塞异步处理，飞速打字绝不丢键或假死。
-- **彻底根除 Shift 中英状态反相死锁**：锁定底层 Wine 引擎恒定处于中文模式，将 `Shift` 中英切换权 100% 交由 Fcitx 5 原生接管，彻底消除中英状态反相顽疾。
-- **零泄漏多方案隔离**：完美兼容 `fcitx5-schemes` 多方案管理，切出豆包时 100% 自动干净回收所有 Wine/Xvfb 进程，保持系统纯净无残留。
+### 1. 零 Wine 原生 Wayland 语音管线
+
+<img src="docs/images/voice_flow.png" alt="DoubaoGO 语音工作流" width="100%" />
+
+- **纯净光标内联 `ClientPreedit` 预览**：通过 `zwp_text_input_v3` 与 X11 IM 在当前编辑光标处直接渲染带下划线的流式草稿，已说完句子逐句 `commitString` 落定，超长听写不折叠、不卡死富文本编辑器。
+- **原生 GTK4 Layer-Shell 底部胶囊（`overlay/doubao-voice-overlay.c`）**：纯 C 编写，锚定屏幕底部居中并启用空输入区域完全鼠标穿透（`KEYBOARD_MODE_NONE`），订阅 D-Bus `AudioLevel` 与 `OverlayNotice` 信号渲染 60 fps 声波与整理动画，隐藏时停帧实现 0% 空闲 CPU 占用。
+- **豆包大模型智能整理（`voice/organize`，端口 `:19283`）**：通过长连接 HTTPS 连接池（`KeepAliveHttpsPool`）在 408.8 ms 暖态下自动去除口语赘词、纠正同音错别字并补全中文标点。
+- **10 秒 Smart Undo 与非阻塞自学习**：智能整理上屏后 10 秒内按 **`Ctrl+Z`** 可立即撤回至原始 ASR 文本；后台异步学习用户稳定改写规则并落盘至 `~/.config/doubao-ime/voice_corrections.json`。
+
+### 2. 官方豆包 0.9.2.7 键盘引擎与持久化 `UserLearner`
+
+<img src="docs/images/candidate_themes.png" alt="豆包官方浅色与深色候选栏主题" width="100%" />
+
+- **深度对接 `0.9.2.7` `rpc.dll` x64 ABI**：经同用户 `AF_UNIX` 套接字串联 `RpcPipe_UpdateHostContextUtf8`（支持 `focus_in`、`key_down_sync` 与退格语境同步）、`RpcPipe_UploadModifyPair`、`RpcPipe_GetInputState` 及优雅退出 `RpcPipe_DeActivate`（触发 `SaveUsrDict`）。
+- **即时降权与改写自学习**：候选排序不满意时按 **`Ctrl+Shift+1-9`** 立即降权并持久化至 `~/.config/doubao-ime/user_learning.json`；退格重写同拼音词条也会自动学习上下文偏好，并支持 `~/.config/doubao-ime/custom_phrase.txt` 自定义短语。
+- **1:1 官方深浅双色 ClassicUI 主题**：内置 `themes/Doubao-Official-Light/` 与 `themes/Doubao-Official-Dark/`，严格还原官方 `0.9.2.7` 圆角阴影卡片、`#4F84FF` / `#5B8CFF` 首选胶囊及 `LabelTextSizeFactor=84` 柔和数字编号。
 
 ---
 
-## 📦 系统依赖与环境
+## 架构总览
 
-- **操作系统**：Linux x86_64（已在 Arch Linux、Omarchy、Ubuntu 22.04+、Fedora 39+ 等系统严苛验证）
-- **桌面环境**：Wayland (Hyprland, Sway, GNOME, KDE) 或 X11
-- **输入法框架**：Fcitx 5.1+ (`fcitx5`, `fcitx5-qt`, `fcitx5-gtk`)
-- **音频服务**：PipeWire 或 ALSA
-- **系统工具**：`wine` (64-bit), `xorg-server-xvfb`, `python3` (3.11+), `cmake`, `gcc` / `clang`
+```mermaid
+flowchart LR
+    subgraph Voice["语音平面（零 Wine 原生）"]
+        PW["PipeWire 音频采集"] --> VD["vinput-daemon（fcitx5-vinput + 补丁 0001..0003）"]
+        VD --> VS["voice/streaming（Opus + WS 流式识别）"]
+        VD --> VO["voice/organize（127.0.0.1:19283 智能整理）"]
+        VD --> OVL["overlay/doubao-voice-overlay（GTK4 Layer-Shell）"]
+        VD --> CP["ClientPreedit 内联草稿 + 10 秒 Ctrl+Z 恢复原文"]
+    end
+
+    subgraph Keyboard["键盘平面（隔离 Wine 宿主）"]
+        FC["Fcitx 5 doubaoime.so"] --> BR["AF_UNIX keyboard_broker.py + UserLearner"]
+        BR --> KH["Wine keyboard-host.exe（MinGW-w64）"]
+        KH --> IM["豆包 0.9.2.7 ImeService.exe（rpc.dll）"]
+    end
+```
+
+关于 `0.9.2.7` x64 RPC 导出签名、D-Bus 接口规范与 ClassicUI 主题细节，请参阅 [架构与协议文档](docs/architecture.md)。
 
 ---
 
-## 🚀 快速上手与部署
+## v1.0.0 实测性能基准
 
-### 1. 源码编译与准备
+以下数据均来自 `v1.0.0` 实机压测与运行态观测，所有用户级 systemd 服务均启用 `MemorySwapMax=0`：
+
+| 评测维度 | `v1.0.0` 实测数据 | 说明 |
+|---|---|---|
+| **按键 RPC 端到端延迟** | **p50 `3.22 ms`** / **p95 `5.91 ms`** / **p99 `6.49 ms`** | `doubaoime.so` -> `keyboard_broker.py` -> `keyboard-host.exe` -> `rpc.dll` 全链路 |
+| **WS 音频掩码与流式编码** | **`184.78 MB/s` XOR**，**0 逐帧建线程** | `voice/streaming` 预计算掩码查表 + `libopus` + OpenSSL EVP |
+| **大模型智能整理（`:19283`）** | **暖态 `408.8 ms`** / **冷态 `434.5 ms`** | `voice/organize` 持久 TLS 连接池 |
+| **常驻内存与 Swap 占用** | `vinput-daemon` **`9.51 MB` RSS**（`0 kB VmSwap`）；`doubao-keyboard` **`434.8 MB` PSS**（`0 kB VmSwap`） | 全部 5 项 systemd 用户服务均为 **`0 kB VmSwap`** |
+| **代码库精简率** | **有效代码 `2,795` 行**，较基线 `5,660` 行精简 **`-50.62%`** | 清理历史 Wine 语音与冗余脚本，性能提升且零功能回退 |
+
+---
+
+## 快速开始
+
+Arch / Omarchy、Ubuntu 与 Fedora 完整依赖表、`innoextract` 构建指引及常见排障请查阅 [完整安装指南](docs/installation.md)。
+
+### 1. 编译原生模块与 Windows RPC 宿主
 
 ```bash
 git clone https://github.com/dunova/doubaogo.git
 cd doubaogo
 
-# 1. 编译 Fcitx 5 原生插件、Wayland 语音悬浮窗与 Windows 宿主进程
+# 编译 Windows x64 RPC 宿主（MinGW-w64）
+mkdir -p build
 x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -Wno-cast-function-type -fno-tree-loop-distribute-patterns \
-  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe -lkernel32 -luser32 -ladvapi32
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe \
+  -lkernel32 -luser32 -ladvapi32
 
-# 2. 提取并初始化官方 0.9.2.7 运行环境
-python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
-python3 scripts/prepare.py init
+# 编译 Fcitx 5 键盘插件（doubaoime.so）与 Wayland 语音胶囊（doubao-voice-overlay）
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
 ```
 
-### 2. 用户级安装与拉起服务
+### 2. 提取官方豆包 0.9.2.7 运行时并安装服务
 
 ```bash
-# 安装到当前用户环境 (~/.local/share/fcitx5)
-python3 scripts/install.py install
-systemctl --user daemon-reload
-systemctl --user enable --now doubao-keyboard.service doubao-voice-overlay.service
+# 请自行准备官方 DoubaoIME 0.9.2.7 安装包（scripts/prepare.py 会自动校验 SHA-256）
+python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
+python3 scripts/prepare.py init
 
-# 重启 Fcitx 5 守护进程
+# 安装 Fcitx 5 插件、语音胶囊与 systemd 用户服务
+python3 scripts/install.py install --enable
 fcitx5 --replace -d
 ```
 
-打开 Fcitx 5 配置工具（`fcitx5-configtool`），在当前输入法列表中添加 **"Doubao / 豆包"** 即可开始使用。
-
----
-
-## ⌨️ 快捷键速查表
-
-| 按键组合 | 功能说明 | 所属链路 |
-|---|---|---|
-| **`Space`** 或 **`1-9`** | 提交首选词或对应数字候选词 | 键盘输入 |
-| **`-` / `=`** 或 **`PageUp` / `PageDown`** | 上一页 / 下一页候选词翻页 | 键盘输入 |
-| **`Ctrl + Shift + 1-9`** | 即时降权错误候选词并持久学习 | 键盘输入 |
-| **`Esc`** | 取消当前预编辑输入拼音 | 键盘输入 |
-| **`Shift`（单次轻点）** | 切换中文 / 英文输入状态（由 Fcitx 5 原生接管） | 键盘输入 |
-| **`Right Ctrl`（轻按一次）** | **开启语音听写**（洁净行内草稿与底部原生 Wayland 声波胶囊） | 语音 (`ClientPreedit`) |
-| **`Right Ctrl`（再次轻按）** | **结束语音听写**；豆包大模型润色直接上屏（10 秒内按 `Ctrl+Z` 恢复原文） | 语音 + 豆包大模型 |
-| **`Right Alt`（长按）** | 按住说话，松手润色直接上屏 | 语音听写 |
-| **`Right Alt + Space`** | 双键开启免提持续语音听写模式 | 语音听写 |
-| **`Right Shift`** | 呼出语音快捷指令与配置面板 | 语音面板 |
-
----
-
-## ⚙️ 高级配置与自定义词库
-
-### 1. 开启实时云端联想候选
-编辑 `~/.local/share/doubao-ime/wineprefix/.../AppData/Roaming/DoubaoIme/conf/config.json`：
-```json
-"keyboard": {
-   "enableCloudCandidate": true,
-   "enableSmartFuzzy": true,
-   "enableCorrect": true
-}
-```
-
-### 2. 自定义短语与快捷输入
-在 `~/.config/doubao-ime/custom_phrase.txt` 中添加个性化短语词条：
-```text
-tuoyaruou 脱亚入欧
-myemail user@example.com
-```
-
----
-
-## 🧪 自动化测试与工程验证
-
-本项目内置全链路自动化测试套件：
+### 3. 安装官方候选主题、语音适配器与 `fcitx5-vinput` 补丁
 
 ```bash
-# 1. 执行核心单元测试集
-python3 -m unittest discover -s tests -p 'test_*.py'
+# 安装 1:1 官方浅色与深色 ClassicUI 主题
+mkdir -p ~/.local/share/fcitx5/themes
+cp -r themes/Doubao-Official-Light themes/Doubao-Official-Dark ~/.local/share/fcitx5/themes/
 
-# 2. 执行无头端到端集成测试 (11/11 项测试通过)
+# 部署零 Wine 语音流式识别与智能整理适配器
+mkdir -p ~/.local/share/vinput/providers/doubaoime ~/.local/share/vinput/services
+install -m 644 voice/doubao_common.py ~/.local/share/vinput/providers/doubaoime/
+install -m 755 voice/streaming ~/.local/share/vinput/providers/doubaoime/streaming
+install -m 755 voice/organize ~/.local/share/vinput/services/doubaoime-organize
+
+# 在上游 fcitx5-vinput 基线 5808fd0 上按序应用 0001..0003 补丁
+git clone https://github.com/xifan2333/fcitx5-vinput /tmp/fcitx5-vinput
+git -C /tmp/fcitx5-vinput checkout 5808fd0
+git -C /tmp/fcitx5-vinput am "$PWD"/patches/fcitx5-vinput/000*.patch
+```
+
+关于补丁版 `fcitx5-vinput` 编译参数、ClassicUI `EnableFractionalScale=False` 高分屏清晰度配置与用户服务管理，请见 [完整安装指南](docs/installation.md)。
+
+---
+
+## 快捷键一览
+
+| 快捷键 | 功能说明 | 通道 |
+|---|---|---|
+| **`Space`** / **`1-9`** | 上屏当前高亮候选词或对应编号候选词 | 键盘 |
+| **`-` / `=`** 或 **`PgUp` / `PgDn`** | 候选栏上一页 / 下一页（同时支持 `,` / `.`） | 键盘 |
+| **`Ctrl+Shift+1-9`** | **即时降权**当前编号候选词并持久化写入用户学习库 | 键盘 |
+| **`Esc`** | 清空当前拼音组合区 | 键盘 |
+| **`Right Alt`** / **`Right Ctrl`** | 按住说话（`Right Alt`）或单击启停（`Right Ctrl`）流式语音听写 | 语音 |
+| **`Ctrl+Z`** | **10 秒 Smart Undo**：智能整理上屏后 10 秒内一键恢复原始 ASR 文本 | 语音 |
+| **`Right Shift`** | 唤起语音场景与命令面板 | 语音 |
+
+---
+
+## 测试与验证
+
+所有自动化测试均在私有目录或独立显示会话中运行，不会改动现有桌面配置：
+
+```bash
+# 1. 运行核心单元测试（原子安装回滚、设置合并、键盘就绪与性能回归）
+pytest -q tests/
+
+# 2. 暂存目录安装、systemd 单元语法校验与无损卸载测试
+python3 tests/integration_install.py
+
+# 3. 隔离 D-Bus + Fcitx 5 + Mock 引擎端到端联调测试
+python3 scripts/headless.py --prefix none -- dbus-run-session -- python3 tests/integration_fcitx.py --mock-engine
+
+# 4. 完整无头 Wine + 官方豆包 0.9.2.7 键盘引擎集成测试
 python3 scripts/headless.py --prefix keyboard -- python3 tests/integration_keyboard.py
-
-# 3. 校验发布源码包与清单一致性
-python3 scripts/package.py --check
 ```
 
 ---
 
-## 📄 开源许可与致谢
+## 文档索引
 
-- 遵循 **Apache-2.0** 与 **MIT** 双重开源许可协议（详见 [LICENSE](LICENSE)）；
-- Windows 二进制核心运行库组件版权归字节跳动所有；
-- 特别鸣谢 Fcitx 5 核心开发团队、开源输入法社区以及 Linux 桌面贡献者。
+- [架构与协议深度说明](docs/architecture.md)：双平面架构、`0.9.2.7` `rpc.dll` x64 ABI、D-Bus 信号规范与 ClassicUI 主题机制。
+- [完整安装指南](docs/installation.md)：Arch / Omarchy、Ubuntu、Fedora 依赖安装、`fcitx5-vinput` 补丁构建与常见故障排查。
+- [隐私、网络与隔离边界](docs/privacy.md)：外连域名说明、本地数据路径、凭据管理与安全边界。
+- [v1.0.0 发布说明](docs/releases/1.0.0.md) 与 [变更日志](CHANGELOG.md)。
+- [贡献指南](CONTRIBUTING.md) 与 [第三方许可声明](THIRD_PARTY.md)。
+
+---
+
+## 许可协议
+
+- **仓库核心代码（`bridge/`、`fcitx5/`、`overlay/`、`voice/`、`themes/`、`scripts/`、`tests/` 与文档）**：采用 [MIT 协议](LICENSE) 开源。
+- **上游语音补丁（`patches/fcitx5-vinput/`）**：派生自 `fcitx5-vinput`（`5808fd0`），仅按 **GPL-3.0** 提供并在构建时单独作用于上游源码树，不与本仓库 MIT 模块混合链接。
+- **官方豆包输入法 0.9.2.7 运行时**：属于字节跳动专有软件，须由用户自行通过官方渠道获取，本仓库不托管亦不重新分发其二进制文件。详情见 [THIRD_PARTY.md](THIRD_PARTY.md)。
