@@ -259,23 +259,16 @@ def _merge_vinput_config(existing_text, prefix):
     scenes['definitions'] = defs
     return json.dumps(data, indent=4, ensure_ascii=False) + '\n'
 
-def _theme_settings(theme):
-    t = 'compact' if theme == 'auto' else theme
-    if t == 'omarchy':
-        return {'UseDarkTheme': 'True', 'Theme': 'omarchy', 'DarkTheme': 'omarchy'}
-    if t in ('official-dark', 'official-light'):
-        return {
-            'UseDarkTheme': 'False' if t == 'official-light' else 'True',
-            'Theme': 'Doubao-Official-Light',
-            'DarkTheme': 'Doubao-Official-Dark',
-        }
-    return {
-        'UseDarkTheme': 'False' if t == 'light' else 'True',
-        'Theme': 'Doubao-Compact-Light',
-        'DarkTheme': 'Doubao-Compact-Dark',
-    }
+def _resolve_theme(theme, prefix):
+    if theme != 'auto': return theme
+    if (shutil.which('omarchy-theme-set-fcitx5')
+            or (prefix / 'share/fcitx5/themes/omarchy/theme.conf').is_file()
+            or (Path.home() / '.local/share/fcitx5/themes/omarchy/theme.conf').is_file()):
+        return 'omarchy'
+    return 'dark'
 
 def configure(prefix, config_dir, theme='auto', dry_run=False):
+    theme = _resolve_theme(theme, prefix)
     changed = []
     def write_if_changed(path, new_text):
         old_text = path.read_text() if path.is_file() else ''
@@ -292,7 +285,9 @@ def configure(prefix, config_dir, theme='auto', dry_run=False):
         'Vertical Candidate List': 'False',
         'PerScreenDPI': 'True',
         'EnableFractionalScale': 'False',
-        **_theme_settings(theme),
+        'UseDarkTheme': 'False' if theme == 'light' else 'True',
+        'Theme': 'omarchy' if theme == 'omarchy' else 'Doubao-Official-Light',
+        'DarkTheme': 'omarchy' if theme == 'omarchy' else 'Doubao-Official-Dark',
     }
     write_if_changed(classic, _merge_ini_lines(classic.read_text() if classic.is_file() else '', updates))
 
@@ -354,11 +349,11 @@ def doctor(prefix, config_dir):
     check('WARN', 'fcitx5-vinput.so addon', bool(_find_vinput_addon(prefix)), 'install patched fcitx5-vinput')
 
     themes_ok = all((prefix / 'share/fcitx5/themes' / t / 'theme.conf').is_file()
-                    for t in ('Doubao-Compact-Light', 'Doubao-Compact-Dark', 'Doubao-Official-Light', 'Doubao-Official-Dark'))
-    check('FAIL', 'DoubaoGO ClassicUI themes', themes_ok, 'run install.py install')
+                    for t in ('Doubao-Official-Light', 'Doubao-Official-Dark'))
+    check('FAIL', 'Official ClassicUI themes', themes_ok, 'run install.py install')
     classic = config_dir / 'fcitx5/conf/classicui.conf'
     classic_txt = classic.read_text() if classic.is_file() else ''
-    has_theme = any(tok in classic_txt for tok in ('Doubao-Compact-', 'Doubao-Official-', 'Theme=omarchy'))
+    has_theme = ('Theme=omarchy' in classic_txt) or ('Doubao-Official-' in classic_txt)
     check('WARN', 'ClassicUI theme & EnableFractionalScale=False',
           has_theme and 'EnableFractionalScale=False' in classic_txt, 'run install.py configure')
     prof = config_dir / 'fcitx5/profile'
@@ -395,7 +390,7 @@ def main():
     ap.add_argument('--prefix', type=Path, default=Path.home() / '.local')
     ap.add_argument('--unit-dir', type=Path, default=Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'systemd/user')
     ap.add_argument('--config-dir', type=Path, default=Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')))
-    ap.add_argument('--theme', choices=['auto', 'compact', 'dark', 'light', 'official-dark', 'official-light', 'omarchy'], default='auto')
+    ap.add_argument('--theme', choices=['auto', 'omarchy', 'dark', 'light'], default='auto')
     ap.add_argument('--settings', action='store_true'); ap.add_argument('--enable', action='store_true')
     ap.add_argument('--reinstall', action='store_true'); ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args(); manifest = STATE / 'install-manifest.json'
