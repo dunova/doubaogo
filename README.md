@@ -8,8 +8,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.1.0)
-[![Tests](https://img.shields.io/badge/Tests-21%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#testing--verification)
+[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.2.0)
+[![Tests](https://img.shields.io/badge/Tests-34%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#testing--verification)
 [![Fcitx 5.1+](https://img.shields.io/badge/Fcitx-5.1+-10B981?style=flat-square)](https://fcitx-im.org/)
 [![Wayland / X11](https://img.shields.io/badge/Session-Wayland%20%7C%20X11-0EA5E9?style=flat-square)](docs/architecture.md)
 [![License MIT](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -174,7 +174,7 @@ python3 scripts/headless.py --prefix keyboard -- python3 tests/integration_keybo
 - [Architecture & Protocol Reference](docs/architecture.md): Dual-plane design, `0.9.2.7` `rpc.dll` x64 ABI, D-Bus contracts, and ClassicUI theme mechanics.
 - [Installation Guide](docs/installation.md): Arch / Omarchy, Ubuntu, and Fedora setup, `fcitx5-vinput` patch build, systemd services, and troubleshooting.
 - [Privacy & Sandbox Boundaries](docs/privacy.md): Network endpoints, local state paths, credential storage, and process isolation guarantees.
-- [Release Notes (v1.1.0)](docs/releases/1.1.0.md), [v1.0.0](docs/releases/1.0.0.md) & [Changelog](CHANGELOG.md).
+- [Release Notes (v1.2.0)](docs/releases/1.2.0.md), [v1.1.0](docs/releases/1.1.0.md), [v1.0.0](docs/releases/1.0.0.md) & [Changelog](CHANGELOG.md).
 - [Contributing](CONTRIBUTING.md) & [Third-Party Notices](THIRD_PARTY.md).
 
 ---

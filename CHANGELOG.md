@@ -2,6 +2,16 @@
 
 All notable changes to DoubaoGO are documented in this file.
 
+## 1.2.0 (2026-12-07)
+
+### Added
+- **`UserLearner v2` Statistical Ranking Engine (`bridge/keyboard_broker.py`)**: Context-aware promotion on non-first selections (`S idx > 0`), multi-hit global generalization, self-healing re-selection recovery, strict same-pinyin and same-length backspace correction (`UploadModifyPair`), multi-part composition syllable guard, emoji protection, 30-day exponential decay, LRU key pruning (`MAX_KEYS = 2000`), and automatic `v1` to `v2` migration.
+- **Omarchy-First Native Theme Detection (`scripts/install.py`, `install.sh`)**: `--theme auto` detects Omarchy and preserves the native `omarchy` Fcitx 5 theme alongside `EnableFractionalScale=False`.
+
+### Changed
+- **Standard System Default Font (`overlay/doubao-voice-overlay.c`)**: Replaced private `PingFang SC` font references with standard Linux `Sans`.
+- **False-Positive Learning Guards**: Restricted backspace correction strictly to verified `backspace` events so Electron `SurroundingText` lag, rephrasing, and punctuation commits never demote normal Chinese words.
+
 ## 1.1.0 (2026-12-07)
 
 ### Added

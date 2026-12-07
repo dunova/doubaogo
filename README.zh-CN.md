@@ -8,8 +8,8 @@
 
 [English](README.md) | **简体中文**
 
-[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.1.0)
-[![Tests](https://img.shields.io/badge/Tests-21%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#测试与验证)
+[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.2.0)
+[![Tests](https://img.shields.io/badge/Tests-34%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#测试与验证)
 [![Fcitx 5.1+](https://img.shields.io/badge/Fcitx-5.1+-10B981?style=flat-square)](https://fcitx-im.org/)
 [![Wayland / X11](https://img.shields.io/badge/Session-Wayland%20%7C%20X11-0EA5E9?style=flat-square)](docs/architecture.md)
 [![License MIT](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -174,7 +174,7 @@ python3 scripts/headless.py --prefix keyboard -- python3 tests/integration_keybo
 - [架构与协议深度说明](docs/architecture.md)：双平面架构、`0.9.2.7` `rpc.dll` x64 ABI、D-Bus 信号规范与 ClassicUI 主题机制。
 - [完整安装指南](docs/installation.md)：Arch / Omarchy、Ubuntu、Fedora 依赖安装、`fcitx5-vinput` 补丁构建与常见故障排查。
 - [隐私、网络与隔离边界](docs/privacy.md)：外连域名说明、本地数据路径、凭据管理与安全边界。
-- [v1.1.0 发布说明](docs/releases/1.1.0.md)、[v1.0.0](docs/releases/1.0.0.md) 与 [变更日志](CHANGELOG.md)。
+- [v1.2.0 发布说明](docs/releases/1.2.0.md)、[v1.1.0](docs/releases/1.1.0.md)、[v1.0.0](docs/releases/1.0.0.md) 与 [变更日志](CHANGELOG.md)。
 - [贡献指南](CONTRIBUTING.md) 与 [第三方许可声明](THIRD_PARTY.md)。
 
 ---
