@@ -97,6 +97,19 @@ class Installation(unittest.TestCase):
             changed2 = installer.configure(prefix, cfg, theme='dark')
             self.assertEqual(changed2, [])
 
+    def test_configure_omarchy_theme_uses_official_omarchy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            area = Path(tmp)
+            prefix, cfg = area / 'local', area / 'config'
+            (cfg / 'fcitx5/conf').mkdir(parents=True)
+            (cfg / 'fcitx5/conf/classicui.conf').write_text('Theme=Doubao-Official-Light\nDarkTheme=Doubao-Official-Dark\n')
+            installer.configure(prefix, cfg, theme='omarchy')
+            classic = (cfg / 'fcitx5/conf/classicui.conf').read_text()
+            self.assertIn('Theme=omarchy', classic)
+            self.assertIn('DarkTheme=omarchy', classic)
+            self.assertIn('EnableFractionalScale=False', classic)
+            self.assertEqual(installer.configure(prefix, cfg, theme='omarchy'), [])
+
     def test_reinstall_backs_up_modified_files_and_replaces(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); manifest = root / 'manifest'; target = root / 'bin/tool'

@@ -12,7 +12,7 @@ VINPUT_PKG_FILE="fcitx5-vinput-doubaogo-2.5.0-x86_64.pkg.tar.zst"
 INSTALL_DIR=""
 PREFIX="${HOME}/.local"
 INSTALLER_PATH=""
-THEME="dark"
+THEME="auto"
 WITH_VOICE=1
 FORCE_SOURCE=0
 MODE="install"
@@ -40,7 +40,7 @@ Options:
   --dir PATH         Checkout directory (default: current repo or ~/.local/share/doubaogo)
   --prefix PATH      Install prefix (default: ~/.local)
   --installer PATH   Path to local DoubaoIME_Installer_0.9.2.7_release.exe
-  --theme dark|light ClassicUI default theme mode (default: dark)
+  --theme MODE       ClassicUI theme: auto|omarchy|dark|light (default: auto; Omarchy uses official 'omarchy' theme)
   --version TAG      Release asset tag (default: v1.1.0)
   --no-voice         Skip patched fcitx5-vinput installation
   --source           Force compiling binaries from source instead of release bundles
@@ -69,8 +69,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$THEME" in
-  dark|light) ;;
-  *) die "--theme must be 'dark' or 'light'" ;;
+  auto|omarchy|dark|light) ;;
+  *) die "--theme must be 'auto', 'omarchy', 'dark', or 'light'" ;;
 esac
 
 TMP_WORK=""
@@ -495,6 +495,9 @@ main() {
   stop_user_services
   python3 "$INSTALL_DIR/scripts/install.py" install --prefix "$PREFIX" --enable --reinstall
   python3 "$INSTALL_DIR/scripts/install.py" configure --prefix "$PREFIX" --theme "$THEME"
+  if { [ "$THEME" = "auto" ] || [ "$THEME" = "omarchy" ]; } && command -v omarchy-theme-set-fcitx5 >/dev/null 2>&1; then
+    omarchy-theme-set-fcitx5 --activate || true
+  fi
   reload_desktop_services
 
   info "[6/6] Running DoubaoGO self-check..."
