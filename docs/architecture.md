@@ -116,14 +116,13 @@ Added by `patches/fcitx5-vinput/0003-feat-overlay-smart-undo-and-stability.patch
 
 ### `com.doubao.VoiceOverlay` (owned by `overlay/doubao-voice-overlay` on `/com/doubao/VoiceOverlay`)
 - Methods: `ShowState(s state)` and `Hide()`.
-- **Wayland Layer-Shell Setup**:
-  - Namespace: `"doubao-voice-overlay"`
-  - Layer: `GTK_LAYER_SHELL_LAYER_OVERLAY`, exclusive zone `-1`
-  - Anchor: `GTK_LAYER_SHELL_EDGE_BOTTOM`, margin `14 px`
-  - Focus: `GTK_LAYER_SHELL_KEYBOARD_MODE_NONE`, `can_focus = FALSE`, `focusable = FALSE`
-  - Click-through: Sets an empty `cairo_region_t` input region on both `realize` and `map` signals.
-- **Zero Idle CPU**: Frame tick callbacks (`gtk_widget_add_tick_callback`) run at 60 fps only while the capsule is visible or fading out, and are detached immediately upon hiding.
-- **Daemon Crash Safety**: Subscribes to `org.freedesktop.DBus.NameOwnerChanged` for `org.fcitx.Vinput` and auto-hides the capsule if the daemon exits unexpectedly.
+- **Wayland Layer-Shell & Pure-C Cairo Flat Bar**:
+  - Namespace: `"doubao-voice-overlay"`, `GTK_LAYER_SHELL_LAYER_OVERLAY`, exclusive zone `-1`, bottom-centered (`14 px` margin).
+  - Geometry & Theme Sync: `0px` sharp pure-black (`#000000`) rectangle (`30 px` height, `1 px #242424` frame, `2 px` left theme stripe) with `colors.toml` live loading (`stat()` cached + `SIGUSR1` instant reload + `DOUBAO_OVERLAY_ACCENT` override), zero external PNG assets (`2x2` clockwise Cairo pixel-matrix for `智能整理中` + `2 px` bottom sweep rail), and relative-luminance contrast selection for the `[Ctrl+Z]` keycap.
+  - Adaptive Silence Gate: Suppresses idle wave motion below adaptive `noise_floor * 1.6 + 0.008` (all `13` bars rest flat at `3 px`) and applies `peak_ref` normalization + `pow(norm, 0.58)` for responsive voice bars on normal speech.
+  - Focus & Click-through: `GTK_LAYER_SHELL_KEYBOARD_MODE_NONE` plus an empty `cairo_region_t` input region applied on both `realize` and `map`.
+- **Zero Idle CPU**: Frame tick callbacks (`gtk_widget_add_tick_callback`) run only while visible or fading out and detach cleanly upon hiding.
+- **Daemon Crash Safety**: Subscribes to `org.freedesktop.DBus.NameOwnerChanged` for `org.fcitx.Vinput` and auto-hides if the daemon exits unexpectedly.
 - **Clean `ClientPreedit` Contract**: When `com.doubao.VoiceOverlay` is present on the session bus, patched `fcitx5-vinput` suppresses textual status banners inside `ClientPreedit` so only clean underlined live speech text appears in the editor.
 
 ---

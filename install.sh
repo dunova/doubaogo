@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO_URL="${DOUBAO_REPO_URL:-https://github.com/dunova/doubaogo.git}"
-RELEASE_TAG="${DOUBAO_RELEASE_TAG:-v1.2.0}"
+RELEASE_TAG="${DOUBAO_RELEASE_TAG:-v1.3.0}"
 INNOEXTRACT_COMMIT="e561d8cb6004776eecb3184c0d56b3534a0c7e15"
 VINPUT_COMMIT="5808fd0"
 VINPUT_PKG_FILE="fcitx5-vinput-doubaogo-2.5.0-x86_64.pkg.tar.zst"
@@ -41,7 +41,7 @@ Options:
   --prefix PATH      Install prefix (default: ~/.local)
   --installer PATH   Path to local DoubaoIME_Installer_0.9.2.7_release.exe
   --theme MODE       ClassicUI theme: auto|omarchy|dark|light (default: auto; Omarchy uses official 'omarchy' theme)
-  --version TAG      Release asset tag (default: v1.2.0)
+  --version TAG      Release asset tag (default: v1.3.0)
   --no-voice         Skip patched fcitx5-vinput installation
   --source           Force compiling binaries from source instead of release bundles
   --doctor           Run read-only diagnostics and exit

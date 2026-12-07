@@ -2,6 +2,16 @@
 
 All notable changes to DoubaoGO are documented in this file.
 
+## 1.3.0 (2026-12-07)
+
+### Added
+- **Omarchy-Native Flat Voice Overlay (`overlay/doubao-voice-overlay.c`)**: Redesigned the GTK4 Layer-Shell voice bar as a pure-black `#000000` `0px` sharp rectangle (`1px #242424` frame, `2px` left theme accent stripe, `30px` height) with zero external PNG dependencies, replacing the skeuomorphic rounded pill, drop shadow, neon blue gradient, and `organize_feather.png` / `organize_star.png`.
+- **Live `colors.toml` & `SIGUSR1` Theme Sync**: Reads `~/.local/state/omarchy/current/theme/colors.toml` with `stat()` `mtime` / `inode` caching, reloads instantaneously on `SIGUSR1` (and supports `DOUBAO_OVERLAY_ACCENT`), renders a `2x2` clockwise Cairo pixel-matrix + `2px` bottom sweep rail for `智能整理中`, and auto-contrasts black/white keycap text for `[Ctrl+Z]` Smart Undo by relative luminance.
+- **Adaptive Silence Gate & Perceptual Voice Sensitivity**: Removed fake idle waveform ripple and REC pulsing so all `13` bars rest completely still at `3px` during silence, while adaptive `noise_floor` + `peak_ref` normalization and a `pow(norm, 0.58)` curve deliver responsive movement for normal speaking volumes.
+
+### Changed
+- **Flagship Bilingual README & Visuals (`README.md`, `README.zh-CN.md`, `docs/images/`)**: Rebuilt `hero.png`, `ui_showcase.png`, `voice_flow.png`, and `voice_demo.gif` at 2x Retina to showcase the `v1.3.0` flat UI, multi-theme adaptation, and comparison/FAQ sections.
+
 ## 1.2.0 (2026-12-07)
 
 ### Added
