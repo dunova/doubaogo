@@ -56,6 +56,8 @@ class Installation(unittest.TestCase):
             self.assertIn(area / 'prefix/share/vinput/providers/doubaoime/streaming', files)
             self.assertIn(area / 'prefix/share/vinput/adapters/doubaoime/organize', files)
             self.assertIn(area / 'units/doubaoime-organize.service', files)
+            self.assertIn(area / 'prefix/share/fcitx5/themes/Doubao-Compact-Dark/theme.conf', files)
+            self.assertIn(area / 'prefix/share/fcitx5/themes/Doubao-Compact-Light/theme.conf', files)
             self.assertIn(area / 'prefix/share/fcitx5/themes/Doubao-Official-Dark/theme.conf', files)
             self.assertIn(area / 'prefix/share/fcitx5/themes/Doubao-Official-Light/theme.conf', files)
             self.assertIn(area / 'prefix/share/doubao-ime-linux/assets/organize_feather.png', files)
@@ -78,12 +80,12 @@ class Installation(unittest.TestCase):
                 'scenes': {'active_scene': '__raw__', 'definitions': [{'id': 'custom', 'label': 'Custom'}]},
             }))
 
-            changed1 = installer.configure(prefix, cfg, theme='dark')
+            changed1 = installer.configure(prefix, cfg, theme='compact')
             self.assertEqual(len(changed1), 4)
             classic = (cfg / 'fcitx5/conf/classicui.conf').read_text()
             self.assertIn('Font="PingFang SC 11"', classic)
             self.assertIn('EnableFractionalScale=False', classic)
-            self.assertIn('DarkTheme=Doubao-Official-Dark', classic)
+            self.assertIn('DarkTheme=Doubao-Compact-Dark', classic)
             prof = (cfg / 'fcitx5/profile').read_text()
             self.assertIn('Name=doubao', prof)
             self.assertIn('DefaultIM=doubao', prof)
@@ -94,7 +96,7 @@ class Installation(unittest.TestCase):
             self.assertNotIn('VINPUT_ASR_ACCESS_TOKEN', json.dumps(vcfg))
             self.assertTrue(list((cfg / 'fcitx5').glob('profile.bak.*')))
 
-            changed2 = installer.configure(prefix, cfg, theme='dark')
+            changed2 = installer.configure(prefix, cfg, theme='compact')
             self.assertEqual(changed2, [])
 
     def test_configure_omarchy_theme_uses_official_omarchy(self):
