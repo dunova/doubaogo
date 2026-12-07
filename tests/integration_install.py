@@ -10,7 +10,7 @@ spec=importlib.util.spec_from_file_location('installer',ROOT/'scripts/install.py
 installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
 with tempfile.TemporaryDirectory(prefix='doubao-install-') as temporary:
     area=Path(temporary)
-    files=installer.plan(area/'prefix with spaces',area/'units',voice=True,settings=True)
+    files=installer.plan(area/'prefix with spaces',area/'units',settings=True)
     manifest=area/'manifest.json'
     installer.apply(files,manifest)
     for path,(data,mode) in files.items():

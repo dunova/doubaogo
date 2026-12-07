@@ -8,7 +8,9 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcitx/statusarea.h>
+#include <fcitx/surroundingtext.h>
 #include <fcitx/userinterface.h>
+#include <fcitx-utils/event.h>
 #include <fcitx-utils/misc.h>
 #include <fcitx-utils/standardpath.h>
 #include <fcitx-utils/utf8.h>
@@ -17,325 +19,344 @@
 #include <sys/un.h>
 #include <poll.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <unordered_set>
 
 struct Reply { int result=0, cursor=0, selected=0, hasNext=0; std::string preedit, commit; std::vector<std::string> candidates; };
 
-static Reply request(const std::string &command) {
-    const char *configured=std::getenv("DOUBAO_KEYBOARD_SOCKET"), *runtime=std::getenv("XDG_RUNTIME_DIR");
-    if (!configured&&!runtime) throw std::runtime_error("Missing runtime directory");
-    std::string path=configured?configured:std::string(runtime)+"/doubaoime-keyboard.sock";
-    sockaddr_un address{}; address.sun_family=AF_UNIX;
-    if(path.size()>=sizeof(address.sun_path))throw std::runtime_error("Socket path too long");
-    std::memcpy(address.sun_path,path.c_str(),path.size()+1);
-    int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
-    if(fd<0)throw std::runtime_error("Cannot create socket");
-    struct Close{int fd;~Close(){close(fd);}} closer{fd};
-    auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
-    auto wait=[&](short events){
-        auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
-        pollfd p{fd,events,0};
-        if(left<=0||poll(&p,1,int(left))<=0)throw std::runtime_error("Engine timeout");
-    };
-    if(connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0){
-        if(errno!=EINPROGRESS)throw std::runtime_error("Engine unavailable");
-        wait(POLLOUT);int error=0;socklen_t len=sizeof(error);getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&len);
-        if(error)throw std::runtime_error("Engine unavailable");
+class BrokerClient {
+public:
+    ~BrokerClient(){closeSocket();}
+    bool connected()const{return fd_>=0;}
+    Reply request(const std::string &command){
+        const char *cfg=std::getenv("DOUBAO_KEYBOARD_SOCKET"), *rt=std::getenv("XDG_RUNTIME_DIR");
+        if(!cfg&&!rt)throw std::runtime_error("Missing runtime directory");
+        std::string path=cfg?cfg:std::string(rt)+"/doubaoime-keyboard.sock";
+        if(fd_>=0&&path!=sockPath_)closeSocket();
+        for(int attempt=0;attempt<2;attempt++){
+            bool reused=false;
+            if(fd_>=0){
+                pollfd chk{fd_,POLLIN|POLLERR|POLLHUP,0};
+                if(poll(&chk,1,0)>0&&(chk.revents&(POLLERR|POLLHUP|POLLNVAL)))closeSocket(); else reused=true;
+            }
+            if(fd_<0)connectSocket(path);
+            try{return exchange(command);}
+            catch(const DisconnectError &){closeSocket();if(reused&&attempt==0)continue;throw std::runtime_error("Engine disconnected");}
+            catch(...){closeSocket();throw;}
+        }
+        throw std::runtime_error("Engine disconnected");
     }
-    std::string outgoing=command+"\n";size_t sent=0;
-    while(sent<outgoing.size()){
-        wait(POLLOUT);auto n=send(fd,outgoing.data()+sent,outgoing.size()-sent,MSG_NOSIGNAL);
-        if(n<0&&errno==EAGAIN)continue;
-        if(n<=0)throw std::runtime_error("Engine disconnected");
-        sent+=size_t(n);
+private:
+    struct DisconnectError : std::runtime_error { using std::runtime_error::runtime_error; };
+    using Clock=std::chrono::steady_clock;
+    void closeSocket(){if(fd_>=0){close(fd_);fd_=-1;}rxBuf_.clear();}
+    static void waitFd(int fd,short ev,Clock::time_point dl,bool disc){
+        for(;;){
+            auto left=std::chrono::duration_cast<std::chrono::milliseconds>(dl-Clock::now()).count();
+            if(left<=0)throw std::runtime_error("Engine timeout");
+            pollfd p{fd,ev,0}; int rc=poll(&p,1,int(left));
+            if(rc<0&&errno==EINTR)continue;
+            if(rc<=0)throw std::runtime_error("Engine timeout");
+            if(disc&&(p.revents&(POLLERR|POLLNVAL)))throw DisconnectError("Engine disconnected");
+            return;
+        }
     }
-    std::string data;char buffer[8192];
-    while(data.find('\n')==std::string::npos){
-        wait(POLLIN);auto n=recv(fd,buffer,sizeof(buffer),0);
-        if(n<0&&errno==EAGAIN)continue;
-        if(n<=0)throw std::runtime_error("Engine disconnected");
-        data.append(buffer,size_t(n));if(data.size()>1000000)throw std::runtime_error("Response too large");
+    void connectSocket(const std::string &path){
+        sockaddr_un addr{}; addr.sun_family=AF_UNIX;
+        if(path.size()>=sizeof(addr.sun_path))throw std::runtime_error("Socket path too long");
+        std::memcpy(addr.sun_path,path.c_str(),path.size()+1);
+        int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+        if(fd<0)throw std::runtime_error("Cannot create socket");
+        if(connect(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0){
+            if(errno!=EINPROGRESS){close(fd);throw std::runtime_error("Engine unavailable");}
+            try{waitFd(fd,POLLOUT,Clock::now()+std::chrono::milliseconds(500),false);}catch(...){close(fd);throw;}
+            int err=0; socklen_t len=sizeof(err); getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len);
+            if(err){close(fd);throw std::runtime_error("Engine unavailable");}
+        }
+        fd_=fd; sockPath_=path; rxBuf_.clear();
     }
-    std::unique_ptr<json_object,decltype(&json_object_put)> object(json_tokener_parse(data.c_str()),json_object_put);
-    if(!object)throw std::runtime_error("Invalid engine response");
-    auto value=[&](const char *name){json_object *v=nullptr;json_object_object_get_ex(object.get(),name,&v);return v;};
-    auto string=[&](const char *name){auto v=value(name);if(!v||!json_object_is_type(v,json_type_string))throw std::runtime_error("Invalid text");
-        std::string s=json_object_get_string(v);if(!fcitx::utf8::validate(s))throw std::runtime_error("Invalid UTF-8");return s;};
-    Reply r;r.result=json_object_get_int(value("result"));r.cursor=json_object_get_int(value("cursor"));r.selected=json_object_get_int(value("selected"));
-    if(auto v=value("has_next"))r.hasNext=json_object_get_int(v);
-    r.preedit=string("preedit");r.commit=string("commit");
-    std::istringstream lines(string("candidates"));std::string candidate;
-    while(std::getline(lines,candidate))if(!candidate.empty())r.candidates.push_back(candidate);
-    if(r.result<0)throw std::runtime_error("Engine rejected request");
-    return r;
-}
+    Reply exchange(const std::string &command){
+        auto dl=Clock::now()+std::chrono::milliseconds(500);
+        std::string out=command+"\n"; size_t sent=0;
+        while(sent<out.size()){
+            waitFd(fd_,POLLOUT,dl,true);
+            auto n=send(fd_,out.data()+sent,out.size()-sent,MSG_NOSIGNAL);
+            if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))continue;
+            if(n<=0)throw DisconnectError("Engine disconnected");
+            sent+=size_t(n);
+        }
+        char buf[8192]; size_t nl=std::string::npos;
+        while((nl=rxBuf_.find('\n'))==std::string::npos){
+            waitFd(fd_,POLLIN,dl,true);
+            auto n=recv(fd_,buf,sizeof(buf),0);
+            if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))continue;
+            if(n<=0)throw DisconnectError("Engine disconnected");
+            rxBuf_.append(buf,size_t(n));
+            if(rxBuf_.size()>1000000)throw std::runtime_error("Response too large");
+        }
+        std::string data=rxBuf_.substr(0,nl); rxBuf_.erase(0,nl+1);
+        std::unique_ptr<json_object,decltype(&json_object_put)> obj(json_tokener_parse(data.c_str()),json_object_put);
+        if(!obj)throw std::runtime_error("Invalid engine response");
+        auto val=[&](const char *k){json_object *v=nullptr;json_object_object_get_ex(obj.get(),k,&v);return v;};
+        auto str=[&](const char *k){auto v=val(k);if(!v||!json_object_is_type(v,json_type_string))throw std::runtime_error("Invalid text");
+            std::string s=json_object_get_string(v);if(!fcitx::utf8::validate(s))throw std::runtime_error("Invalid UTF-8");return s;};
+        Reply r; r.result=json_object_get_int(val("result")); r.cursor=json_object_get_int(val("cursor")); r.selected=json_object_get_int(val("selected"));
+        if(auto v=val("has_next"))r.hasNext=json_object_get_int(v);
+        r.preedit=str("preedit"); r.commit=str("commit");
+        std::string cs=str("candidates");
+        for(size_t i=0,j;i<cs.size();i=j+1){
+            j=cs.find('\n',i); if(j==std::string::npos)j=cs.size();
+            if(j>i)r.candidates.push_back(cs.substr(i,j-i));
+            if(j==cs.size())break;
+        }
+        if(r.result<0)throw std::runtime_error("Engine rejected request");
+        return r;
+    }
+    int fd_=-1; std::string sockPath_, rxBuf_;
+};
 
 class Engine;
 class Word final:public fcitx::CandidateWord {
 public:
-    Word(Engine *engine,int index,unsigned generation,std::string text):CandidateWord(fcitx::Text(text)),engine_(engine),index_(index),generation_(generation){}
+    Word(Engine *e,int idx,unsigned gen,std::string t):CandidateWord(fcitx::Text(t)),engine_(e),index_(idx),generation_(gen){}
     void select(fcitx::InputContext *ic)const override;
-private:Engine *engine_;int index_;unsigned generation_;
+private: Engine *engine_; int index_; unsigned generation_;
 };
 
 class Engine final:public fcitx::InputMethodEngine {
 public:
     explicit Engine(fcitx::Instance *instance):instance_(instance){
-        settingsAction_.setShortText("豆包设置");
-        settingsAction_.setIcon("doubao-ime-linux");
-        settingsAction_.registerAction("doubao-settings", &instance_->userInterfaceManager());
+        settingsAction_.setShortText("豆包设置"); settingsAction_.setIcon("doubao-ime-linux");
+        settingsAction_.registerAction("doubao-settings",&instance_->userInterfaceManager());
         settingsConnection_=settingsAction_.connect<fcitx::SimpleAction::Activated>([](fcitx::InputContext *){
-            auto desktop=fcitx::StandardPath::global().locate(
-                fcitx::StandardPath::Type::Data, "applications/doubao-settings.desktop");
-            if(!desktop.empty())fcitx::startProcess({"gio", "launch", desktop});
+            auto d=fcitx::StandardPath::global().locate(fcitx::StandardPath::Type::Data,"applications/doubao-settings.desktop");
+            if(!d.empty())fcitx::startProcess({"gio","launch",d});
         });
-        if(!std::getenv("DOUBAO_KEYBOARD_SOCKET")){
-            const char *runtime=std::getenv("XDG_RUNTIME_DIR");
-            if(runtime){
-                std::string path=std::string(runtime)+"/doubaoime-keyboard.sock";
-                if(access(path.c_str(),F_OK)!=0)ensureBackendStarted();
-            }
-        }
+        if(!std::getenv("DOUBAO_KEYBOARD_SOCKET"))
+            if(const char *rt=std::getenv("XDG_RUNTIME_DIR"))
+                if(access((std::string(rt)+"/doubaoime-keyboard.sock").c_str(),F_OK)!=0)ensureBackendStarted();
     }
     void activate(const fcitx::InputMethodEntry &,fcitx::InputContextEvent &event)override {
-        if(!fcitx::StandardPath::global().locate(fcitx::StandardPath::Type::Data,
-                                               "applications/doubao-settings.desktop").empty()){
-            event.inputContext()->statusArea().addAction(fcitx::StatusGroup::InputMethod, &settingsAction_);
+        if(!fcitx::StandardPath::global().locate(fcitx::StandardPath::Type::Data,"applications/doubao-settings.desktop").empty()){
+            event.inputContext()->statusArea().addAction(fcitx::StatusGroup::InputMethod,&settingsAction_);
             event.inputContext()->updateUserInterface(fcitx::UserInterfaceComponent::StatusArea);
         }
         target_=event.inputContext()->watch();
         if(sensitive(target_.get()))return;
-        transact(event.inputContext(),"F");
+        transact(event.inputContext(),"F"); sendContext(event.inputContext(),"focus_in");
     }
     void reset(const fcitx::InputMethodEntry &,fcitx::InputContextEvent &event)override {
-        if(target_.get()==event.inputContext()){try{request("R");}catch(...){}target_.unwatch();}
-        clear(event.inputContext());
+        cancelRefresh(); auto *ic=event.inputContext();
+        bool isTarget=(target_.get()==ic||target_.get()==nullptr);
+        if(!hasActiveComposition_&&currentPreedit_.empty()){consumedKeys_.clear();if(hasErrorBanner_&&isTarget)clear(ic);return;}
+        if(isTarget){if(target_.get()==ic){try{client_.request("R");}catch(...){}target_.unwatch();}clear(ic);}
+        else consumedKeys_.clear();
     }
     void choose(fcitx::InputContext *ic,int index,unsigned generation){
         if(ic!=target_.get()||generation!=generation_||!ic->hasFocus()||sensitive(ic))return;
         transact(ic,"S "+std::to_string(index));
     }
     void keyEvent(const fcitx::InputMethodEntry &,fcitx::KeyEvent &event)override {
-        auto keycode=event.rawKey().code();
-        auto *ic=event.inputContext();
+        auto keycode=event.rawKey().code(); auto *ic=event.inputContext();
         if(sensitive(ic))return;
-
-        // 1. Release 事件严格对称闭环处理：
-        // 若此按键的按下事件（KeyDown）此前被输入法消费，则释放事件必须无条件由输入法消费闭环，
-        // 绝不能漏放给客户端应用，防止客户端应用丢失 Release 从而陷入物理 Auto-Repeat 连击狂删。
-        if(event.isRelease()){
-            if(consumedKeys_.erase(keycode)){
-                event.filterAndAccept();
-                return;
-            }
-            // 若此按键此前未被消费（已放行给应用），则 Release 必须原样放行给应用
-            return;
-        }
-
-        // 2. 修饰快捷键组合直通：
-        if(event.key().states().testAny(fcitx::KeyStates(fcitx::KeyState::Ctrl)|fcitx::KeyState::Alt|fcitx::KeyState::Super|fcitx::KeyState::Super2)){
-            if(!event.key().isModifier()&&target_.get()==ic){try{request("R");}catch(...){}clear(ic);target_.unwatch();}
-            consumedKeys_.erase(keycode);
-            return;
-        }
-        if(target_.get()!=ic){target_=ic->watch();transact(ic,"F");if(target_.get()!=ic)return;}
-
-        auto sym=event.rawKey().sym();
-        auto unicode=fcitx::Key::keySymToUnicode(sym);
-        auto candidates=ic->inputPanel().candidateList();
-        bool hasCandidates=candidates&&!candidates->empty();
-        bool hasComp=hasCandidates||!currentPreedit_.empty();
-
-        // 3. 候选词交互（有候选词列表时）：
-        if(hasCandidates){
-            int index=unicode>='1'&&unicode<='9'?int(unicode-'1'):-1;
-            if(sym==FcitxKey_space)index=candidates->cursorIndex()<0?0:candidates->cursorIndex();
-            if(index>=0&&index<candidates->size()){
-                candidates->candidate(index).select(ic);
-                consumedKeys_.insert(keycode);
-                event.filterAndAccept();
-                return;
-            }
-            bool noMod=!event.key().states().testAny(
-                fcitx::KeyStates(fcitx::KeyState::Ctrl)|fcitx::KeyState::Alt|
-                fcitx::KeyState::Super|fcitx::KeyState::Super2|fcitx::KeyState::Shift);
-            bool isNextPage=event.key().checkKeyList(instance_->globalConfig().defaultNextPage())||
-                (noMod&&(sym==FcitxKey_equal||sym==FcitxKey_period||
-                         sym==FcitxKey_Page_Down||sym==FcitxKey_KP_Page_Down));
-            bool isPrevPage=event.key().checkKeyList(instance_->globalConfig().defaultPrevPage())||
-                (noMod&&(sym==FcitxKey_minus||sym==FcitxKey_comma||
-                         sym==FcitxKey_Page_Up||sym==FcitxKey_KP_Page_Up));
-            if(isNextPage||isPrevPage){
-                if(auto *pages=candidates->toPageable()){
-                    if(isNextPage){
-                        if(hasMoreCandidates_&&pages->currentPage()+2>=pages->totalPages())
-                            expandCandidates(candidates.get());
-                        if(pages->hasNext())pages->next();
-                    }else if(pages->hasPrev()){
-                        pages->prev();
-                    }
-                    consumedKeys_.insert(keycode);
-                    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
-                    event.filterAndAccept();
-                    return;
-                }
-            }
-            bool isNextCand=event.key().checkKeyList(instance_->globalConfig().defaultNextCandidate())||
-                (noMod&&(sym==FcitxKey_Down||sym==FcitxKey_Right));
-            bool isPrevCand=event.key().checkKeyList(instance_->globalConfig().defaultPrevCandidate())||
-                (noMod&&(sym==FcitxKey_Up||sym==FcitxKey_Left));
-            if(isNextCand||isPrevCand){
-                if(auto *cursor=candidates->toCursorMovable()){
-                    if(isNextCand){
-                        auto *pages=candidates->toPageable();
-                        if(hasMoreCandidates_&&pages&&pages->currentPage()+2>=pages->totalPages())
-                            expandCandidates(candidates.get());
-                        cursor->nextCandidate();
-                    }else{
-                        cursor->prevCandidate();
-                    }
-                    consumedKeys_.insert(keycode);
-                    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
-                    event.filterAndAccept();
-                    return;
-                }
+        if(event.isRelease()){if(consumedKeys_.erase(keycode))event.filterAndAccept();return;}
+        cancelRefresh();
+        auto st=event.key().states();
+        auto rawSt=event.rawKey().states();
+        auto cands=ic->inputPanel().candidateList();
+        bool hasCands=hasActiveComposition_&&cands&&!cands->empty();
+        // Ctrl+Shift+1..9 demotes candidate at global index immediately.
+        // Note: event.key().normalize() strips Shift from Control+Shift+!, so check rawSt too.
+        if(hasCands&&st.test(fcitx::KeyState::Ctrl)&&(st.test(fcitx::KeyState::Shift)||rawSt.test(fcitx::KeyState::Shift))&&
+           !st.testAny(fcitx::KeyStates(fcitx::KeyState::Alt)|fcitx::KeyState::Super|fcitx::KeyState::Super2)){
+            int d=digitKey(event.rawKey().sym()); if(d<0)d=digitKey(event.key().sym());
+            if(d>=0&&d<cands->size()){
+                int off=cands->toPageable()?cands->toPageable()->currentPage()*9:0;
+                transact(ic,"D "+std::to_string(off+d)); consumedKeys_.insert(keycode); event.filterAndAccept(); return;
             }
         }
-
-        // 4. 空闲状态保护门禁：
-        // 当输入法处于空闲状态（无预编辑拼音且无候选词）时，编辑与光标导航键必须直接原生放行给应用，
-        // 绝不走跨进程 Wine RPC。从根本上杜绝空闲退格时因跨进程超时或状态不一致导致的狂删与卡死。
+        if(st.testAny(fcitx::KeyStates(fcitx::KeyState::Ctrl)|fcitx::KeyState::Alt|fcitx::KeyState::Super|fcitx::KeyState::Super2)){
+            if(!event.key().isModifier()&&target_.get()==ic&&(hasActiveComposition_||!currentPreedit_.empty())){
+                try{client_.request("R");}catch(...){}clear(ic);target_.unwatch();
+            }
+            consumedKeys_.erase(keycode); return;
+        }
+        if(target_.get()!=ic){target_=ic->watch();transact(ic,"F");if(target_.get()!=ic)return;sendContext(ic,"focus_in");}
+        auto sym=event.rawKey().sym(); auto uni=fcitx::Key::keySymToUnicode(sym);
+        cands=ic->inputPanel().candidateList(); hasCands=hasActiveComposition_&&cands&&!cands->empty();
+        bool hasComp=hasCands||!currentPreedit_.empty();
+        if(hasCands){
+            int idx=(uni>='1'&&uni<='9')?int(uni-'1'):-1;
+            if(sym==FcitxKey_space)idx=cands->cursorIndex()<0?0:cands->cursorIndex();
+            if(idx>=0&&idx<cands->size()){cands->candidate(idx).select(ic);consumedKeys_.insert(keycode);event.filterAndAccept();return;}
+            bool noMod=!st.testAny(fcitx::KeyStates(fcitx::KeyState::Ctrl)|fcitx::KeyState::Alt|fcitx::KeyState::Super|fcitx::KeyState::Super2|fcitx::KeyState::Shift);
+            bool nextPg=event.key().checkKeyList(instance_->globalConfig().defaultNextPage())||(noMod&&(sym==FcitxKey_equal||sym==FcitxKey_period||sym==FcitxKey_Page_Down||sym==FcitxKey_KP_Page_Down));
+            bool prevPg=event.key().checkKeyList(instance_->globalConfig().defaultPrevPage())||(noMod&&(sym==FcitxKey_minus||sym==FcitxKey_comma||sym==FcitxKey_Page_Up||sym==FcitxKey_KP_Page_Up));
+            if((nextPg||prevPg)&&cands->toPageable()){
+                auto *pg=cands->toPageable();
+                if(nextPg){if(hasMoreCandidates_&&pg->currentPage()+2>=pg->totalPages())expandCandidates(cands.get());if(pg->hasNext())pg->next();}
+                else if(pg->hasPrev())pg->prev();
+                consumedKeys_.insert(keycode); ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel); event.filterAndAccept(); return;
+            }
+            bool nextC=event.key().checkKeyList(instance_->globalConfig().defaultNextCandidate())||(noMod&&(sym==FcitxKey_Down||sym==FcitxKey_Right));
+            bool prevC=event.key().checkKeyList(instance_->globalConfig().defaultPrevCandidate())||(noMod&&(sym==FcitxKey_Up||sym==FcitxKey_Left));
+            if((nextC||prevC)&&cands->toCursorMovable()){
+                auto *cur=cands->toCursorMovable();
+                if(nextC){auto *pg=cands->toPageable();if(hasMoreCandidates_&&pg&&pg->currentPage()+2>=pg->totalPages())expandCandidates(cands.get());cur->nextCandidate();}
+                else cur->prevCandidate();
+                consumedKeys_.insert(keycode); ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel); event.filterAndAccept(); return;
+            }
+        }
+        // Idle-state protection: pass edit/navigation keys straight to app.
         if(!hasComp){
-            switch(sym){
-            case FcitxKey_BackSpace:
-            case FcitxKey_Delete:
-            case FcitxKey_Return:
-            case FcitxKey_KP_Enter:
-            case FcitxKey_Tab:
-            case FcitxKey_Escape:
-            case FcitxKey_Left:
-            case FcitxKey_Right:
-            case FcitxKey_Up:
-            case FcitxKey_Down:
-            case FcitxKey_Home:
-            case FcitxKey_End:
-            case FcitxKey_Page_Up:
-            case FcitxKey_Page_Down:
-                consumedKeys_.erase(keycode);
-                return;
-            default:
-                break;
+            if(sym==FcitxKey_BackSpace){
+                popUtf8Char(recentCommitted_);
+                if(client_.connected()&&!event.rawKey().states().test(fcitx::KeyState::Repeat)&&
+                   (std::chrono::steady_clock::now()-lastCommitTime_)<=std::chrono::seconds(8))sendContext(ic,"backspace");
+                consumedKeys_.erase(keycode); return;
             }
+            static const fcitx::KeySym idle[]={FcitxKey_Delete,FcitxKey_Return,FcitxKey_KP_Enter,FcitxKey_Tab,FcitxKey_Escape,
+                FcitxKey_Left,FcitxKey_Right,FcitxKey_Up,FcitxKey_Down,FcitxKey_Home,FcitxKey_End,FcitxKey_Page_Up,FcitxKey_Page_Down};
+            if(std::find(std::begin(idle),std::end(idle),sym)!=std::end(idle)){consumedKeys_.erase(keycode);return;}
         }
-
-        // 5. 将常规按键转为 vk 发送给 Wine 引擎：
         unsigned vk=symToVk(sym,event.rawKey());
-        if(!vk){
-            consumedKeys_.erase(keycode);
-            return;
-        }
-
-        if(transact(ic,"K "+std::to_string(vk)+" 0")){
-            consumedKeys_.insert(keycode);
-            event.filterAndAccept();
-        }else{
-            consumedKeys_.erase(keycode);
-        }
+        if(!vk){consumedKeys_.erase(keycode);return;}
+        if(!hasComp)sendContext(ic,"key_down_sync");
+        if(transact(ic,"K "+std::to_string(vk)+" 0")){consumedKeys_.insert(keycode);event.filterAndAccept();}
+        else consumedKeys_.erase(keycode);
     }
 private:
     friend class Word;
+    static int digitKey(fcitx::KeySym sym){
+        auto u=fcitx::Key::keySymToUnicode(sym);
+        if(u>='1'&&u<='9')return int(u-'1');
+        static const fcitx::KeySym sh[]={FcitxKey_exclam,FcitxKey_at,FcitxKey_numbersign,FcitxKey_dollar,FcitxKey_percent,
+            FcitxKey_asciicircum,FcitxKey_ampersand,FcitxKey_asterisk,FcitxKey_parenleft};
+        for(int i=0;i<9;i++)if(sh[i]==sym)return i;
+        return -1;
+    }
+    static std::string utf8Tail(const std::string &s,size_t maxC){
+        size_t n=0,pos=s.size(); while(pos>0&&n<maxC)if(((unsigned char)s[--pos]&0xc0)!=0x80)n++;
+        return s.substr(pos);
+    }
+    static size_t utf8BytePos(const std::string &s,unsigned idx){
+        size_t pos=0; for(unsigned c=0;pos<s.size()&&c<idx;c++){pos++;while(pos<s.size()&&((unsigned char)s[pos]&0xc0)==0x80)pos++;}
+        return pos;
+    }
+    static void popUtf8Char(std::string &s){while(!s.empty()&&((unsigned char)s.back()&0xc0)==0x80)s.pop_back();if(!s.empty())s.pop_back();}
+    static std::string toHex(const std::string &s){
+        if(s.empty())return "-";
+        static const char hex[]="0123456789abcdef"; std::string out; out.reserve(s.size()*2);
+        for(unsigned char c:s){out.push_back(hex[c>>4]);out.push_back(hex[c&15]);}
+        return out;
+    }
+    void sendContext(fcitx::InputContext *ic,const char *reason){
+        std::string before,after;
+        if(ic&&ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)&&ic->surroundingText().isValid()){
+            const auto &st=ic->surroundingText(); const auto &t=st.text();
+            size_t pos=utf8BytePos(t,st.cursor());
+            before=utf8Tail(t.substr(0,pos),24);
+            std::string tail=t.substr(pos); after=tail.substr(0,utf8BytePos(tail,16));
+            if(std::strcmp(reason,"backspace")==0)popUtf8Char(before);
+        }else before=recentCommitted_;
+        try{client_.request("C "+toHex(before)+" "+toHex(after)+" "+reason);}catch(...){}
+    }
     static unsigned symToVk(fcitx::KeySym sym,const fcitx::Key &rawKey){
-        auto unicode=fcitx::Key::keySymToUnicode(sym);
-        unsigned vk=0;
-        if(unicode>='a'&&unicode<='z')vk=unicode-'a'+'A';
-        else if((unicode>='A'&&unicode<='Z')||(unicode>='0'&&unicode<='9')||unicode==' ')vk=unicode;
-        else switch(sym){
-        case FcitxKey_BackSpace:vk=8;break;case FcitxKey_Tab:vk=9;break;
-        case FcitxKey_Return:case FcitxKey_KP_Enter:vk=13;break;
-        case FcitxKey_Escape:vk=27;break;case FcitxKey_Left:vk=37;break;case FcitxKey_Right:vk=39;break;
-        case FcitxKey_Home:vk=36;break;case FcitxKey_End:vk=35;break;case FcitxKey_Delete:vk=46;break;
-        case FcitxKey_comma:case FcitxKey_less:vk=188;break;
-        case FcitxKey_period:case FcitxKey_greater:vk=190;break;
-        case FcitxKey_apostrophe:case FcitxKey_quotedbl:vk=222;break;
-        case FcitxKey_semicolon:case FcitxKey_colon:vk=186;break;
-        case FcitxKey_slash:case FcitxKey_question:vk=191;break;
-        case FcitxKey_minus:case FcitxKey_underscore:vk=189;break;
-        case FcitxKey_equal:case FcitxKey_plus:vk=187;break;
-        case FcitxKey_bracketleft:case FcitxKey_braceleft:vk=219;break;
-        case FcitxKey_bracketright:case FcitxKey_braceright:vk=221;break;
-        case FcitxKey_backslash:case FcitxKey_bar:vk=220;break;
-        case FcitxKey_grave:case FcitxKey_asciitilde:vk=192;break;
-        case FcitxKey_exclam:vk='1';break;case FcitxKey_at:vk='2';break;
-        case FcitxKey_numbersign:vk='3';break;case FcitxKey_dollar:vk='4';break;
-        case FcitxKey_percent:vk='5';break;case FcitxKey_asciicircum:vk='6';break;
-        case FcitxKey_ampersand:vk='7';break;case FcitxKey_asterisk:vk='8';break;
-        case FcitxKey_parenleft:vk='9';break;case FcitxKey_parenright:vk='0';break;
-        default:return 0;
+        auto u=fcitx::Key::keySymToUnicode(sym); unsigned vk=0;
+        if(u>='a'&&u<='z')vk=u-'a'+'A';
+        else if((u>='A'&&u<='Z')||(u>='0'&&u<='9')||u==' ')vk=u;
+        else{
+            static const std::pair<fcitx::KeySym,unsigned> tbl[]={
+                {FcitxKey_BackSpace,8},{FcitxKey_Tab,9},{FcitxKey_Return,13},{FcitxKey_KP_Enter,13},{FcitxKey_Escape,27},
+                {FcitxKey_End,35},{FcitxKey_Home,36},{FcitxKey_Left,37},{FcitxKey_Right,39},{FcitxKey_Delete,46},
+                {FcitxKey_semicolon,186},{FcitxKey_colon,186},{FcitxKey_equal,187},{FcitxKey_plus,187},
+                {FcitxKey_comma,188},{FcitxKey_less,188},{FcitxKey_minus,189},{FcitxKey_underscore,189},
+                {FcitxKey_period,190},{FcitxKey_greater,190},{FcitxKey_slash,191},{FcitxKey_question,191},
+                {FcitxKey_grave,192},{FcitxKey_asciitilde,192},{FcitxKey_bracketleft,219},{FcitxKey_braceleft,219},
+                {FcitxKey_backslash,220},{FcitxKey_bar,220},{FcitxKey_bracketright,221},{FcitxKey_braceright,221},
+                {FcitxKey_apostrophe,222},{FcitxKey_quotedbl,222},{FcitxKey_exclam,'1'},{FcitxKey_at,'2'},
+                {FcitxKey_numbersign,'3'},{FcitxKey_dollar,'4'},{FcitxKey_percent,'5'},{FcitxKey_asciicircum,'6'},
+                {FcitxKey_ampersand,'7'},{FcitxKey_asterisk,'8'},{FcitxKey_parenleft,'9'},{FcitxKey_parenright,'0'}};
+            for(auto &kv:tbl)if(kv.first==sym){vk=kv.second;break;}
+            if(!vk)return 0;
         }
         if(rawKey.states().test(fcitx::KeyState::Shift))vk|=0x1000;
         if(rawKey.states().test(fcitx::KeyState::CapsLock))vk|=0x2000;
         return vk;
     }
     static bool sensitive(fcitx::InputContext *ic){return !ic||ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive);}
+    void cancelRefresh(){refreshTimer_.reset();}
+    void armRefresh(){
+        cancelRefresh(); if(!hasActiveComposition_)return;
+        refreshTimer_=instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC,fcitx::now(CLOCK_MONOTONIC)+140000ULL,10000ULL,
+            [this](fcitx::EventSourceTime *s,uint64_t){s->setEnabled(false);pollCloudRefresh();return true;});
+    }
+    void pollCloudRefresh(){
+        auto *ic=target_.get(); if(!ic||!hasActiveComposition_||!ic->hasFocus()||sensitive(ic))return;
+        unsigned gen=generation_;
+        try{
+            auto r=client_.request("P"); r.commit.clear();
+            if(generation_==gen&&hasActiveComposition_&&!r.candidates.empty()&&(r.candidates!=lastCandidates_||r.preedit!=currentPreedit_)){generation_++;applyPanel(ic,r);}
+        }catch(...){}
+    }
     void clear(fcitx::InputContext *ic){
-        generation_++;
-        hasMoreCandidates_=false;
-        currentPreedit_.clear();
-        consumedKeys_.clear();
-        ic->inputPanel().reset();
-        ic->updatePreedit();
-        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        cancelRefresh(); generation_++; hasActiveComposition_=hasErrorBanner_=hasMoreCandidates_=false;
+        currentPreedit_.clear(); lastCandidates_.clear(); consumedKeys_.clear();
+        ic->inputPanel().reset(); ic->updatePreedit(); ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
     void expandCandidates(fcitx::CandidateList *candidates){
         auto *mod=candidates?candidates->toModifiable():nullptr;
         if(!mod||!hasMoreCandidates_)return;
-        int existing=mod->totalSize();
-        if(existing<=0)return;
+        int existing=mod->totalSize(); if(existing<=0)return;
         try{
-            auto reply=request("M "+std::to_string(existing));
-            for(size_t i=size_t(existing);i<reply.candidates.size();i++)
-                mod->append(std::make_unique<Word>(this,int(i),generation_,reply.candidates[i]));
-            hasMoreCandidates_=reply.hasNext!=0&&int(reply.candidates.size())>existing;
-        }catch(const std::exception &){
-            hasMoreCandidates_=false;
+            auto reply=client_.request("M "+std::to_string(existing));
+            for(size_t i=size_t(existing);i<reply.candidates.size();i++)mod->append(std::make_unique<Word>(this,int(i),generation_,reply.candidates[i]));
+            lastCandidates_=reply.candidates; hasMoreCandidates_=reply.hasNext!=0&&int(reply.candidates.size())>existing;
+        }catch(const std::exception &){hasMoreCandidates_=false;}
+    }
+    void applyPanel(fcitx::InputContext *ic,const Reply &reply){
+        hasMoreCandidates_=reply.hasNext!=0; currentPreedit_=reply.preedit;
+        hasActiveComposition_=!reply.preedit.empty()||!reply.candidates.empty(); hasErrorBanner_=false; lastCandidates_=reply.candidates;
+        auto &panel=ic->inputPanel(); panel.reset();
+        if(!reply.commit.empty()&&ic->hasFocus()){
+            ic->commitString(reply.commit); recentCommitted_=utf8Tail(recentCommitted_+reply.commit,24);
+            lastCommitTime_=std::chrono::steady_clock::now();
         }
+        fcitx::Text preedit(reply.preedit,fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline)|fcitx::TextFormatFlag::DontCommit);
+        preedit.setCursor(std::max(0,std::min(reply.cursor,int(reply.preedit.size()))));
+        panel.setClientPreedit(preedit);
+        if(!ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit))panel.setPreedit(preedit);
+        if(!reply.candidates.empty()){
+            auto list=std::make_unique<fcitx::CommonCandidateList>(); list->setPageSize(9); list->setLabels({"1","2","3","4","5","6","7","8","9"});
+            list->setCursorPositionAfterPaging(fcitx::CursorPositionAfterPaging::ResetToFirst);
+            for(size_t i=0;i<reply.candidates.size();i++)list->append(std::make_unique<Word>(this,int(i),generation_,reply.candidates[i]));
+            list->setGlobalCursorIndex(std::max(0,std::min(reply.selected,int(reply.candidates.size())-1)));
+            panel.setCandidateList(std::move(list));
+        }
+        ic->updatePreedit(); ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
     bool transact(fcitx::InputContext *ic,const std::string &command){
+        cancelRefresh(); bool hadActive=hasActiveComposition_||!currentPreedit_.empty();
         try{
-            auto reply=request(command);generation_++;
-            hasMoreCandidates_=reply.hasNext!=0;
-            currentPreedit_=reply.preedit;
-            auto &panel=ic->inputPanel();panel.reset();
-            if(!reply.commit.empty()&&ic->hasFocus())ic->commitString(reply.commit);
-            fcitx::Text preedit(reply.preedit,fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline)|fcitx::TextFormatFlag::DontCommit);
-            preedit.setCursor(std::max(0,std::min(reply.cursor,int(reply.preedit.size()))));
-            panel.setClientPreedit(preedit);
-            if(!ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit))
-                panel.setPreedit(preedit);
-            if(!reply.candidates.empty()){
-                auto list=std::make_unique<fcitx::CommonCandidateList>();list->setPageSize(9);
-                list->setLabels({"1","2","3","4","5","6","7","8","9"});
-                list->setCursorPositionAfterPaging(fcitx::CursorPositionAfterPaging::ResetToFirst);
-                for(size_t i=0;i<reply.candidates.size();i++)list->append(std::make_unique<Word>(this,int(i),generation_,reply.candidates[i]));
-                list->setGlobalCursorIndex(std::max(0,std::min(reply.selected,int(reply.candidates.size())-1)));
-                panel.setCandidateList(std::move(list));
+            auto reply=client_.request(command); generation_++;
+            bool nowActive=!reply.preedit.empty()||!reply.candidates.empty();
+            if(command=="F"&&!hadActive&&reply.commit.empty()&&!nowActive){
+                hasMoreCandidates_=hasActiveComposition_=hasErrorBanner_=false; currentPreedit_.clear(); lastCandidates_.clear(); return reply.result>0;
             }
-            ic->updatePreedit();ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+            applyPanel(ic,reply);
+            if(hasActiveComposition_&&!command.empty()&&command[0]!='F'&&command[0]!='P')armRefresh();
             return reply.result>0;
         }catch(const std::exception &){
-            clear(ic);target_.unwatch();
-            ensureBackendStarted();
-            if(command!="F"){
-                ic->inputPanel().setAuxUp(fcitx::Text("豆包引擎启动中，请稍候..."));
-                ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
-            }
+            if(hadActive)clear(ic); else{hasActiveComposition_=hasMoreCandidates_=false;currentPreedit_.clear();lastCandidates_.clear();consumedKeys_.clear();}
+            target_.unwatch(); ensureBackendStarted();
+            if(command!="F"){hasErrorBanner_=true;ic->inputPanel().setAuxUp(fcitx::Text("豆包引擎启动中，请稍候..."));ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);}
             return false;
         }
     }
@@ -343,18 +364,14 @@ private:
         if(std::getenv("DOUBAO_KEYBOARD_SOCKET"))return;
         auto now=std::chrono::steady_clock::now();
         if(now-lastStartAttempt_<std::chrono::seconds(5))return;
-        lastStartAttempt_=now;
-        fcitx::startProcess({"systemctl","--user","start","doubao-keyboard.service"});
+        lastStartAttempt_=now; fcitx::startProcess({"systemctl","--user","start","doubao-keyboard.service"});
     }
-    fcitx::Instance *instance_;
-    fcitx::SimpleAction settingsAction_;
-    fcitx::ScopedConnection settingsConnection_;
-    fcitx::TrackableObjectReference<fcitx::InputContext> target_;
-    unsigned generation_=0;
-    bool hasMoreCandidates_=false;
-    std::unordered_set<unsigned> consumedKeys_;
-    std::string currentPreedit_;
-    std::chrono::steady_clock::time_point lastStartAttempt_{};
+    fcitx::Instance *instance_; fcitx::SimpleAction settingsAction_; fcitx::ScopedConnection settingsConnection_;
+    fcitx::TrackableObjectReference<fcitx::InputContext> target_; BrokerClient client_;
+    std::unique_ptr<fcitx::EventSourceTime> refreshTimer_;
+    unsigned generation_=0; bool hasActiveComposition_=false, hasErrorBanner_=false, hasMoreCandidates_=false;
+    std::unordered_set<unsigned> consumedKeys_; std::string currentPreedit_, recentCommitted_;
+    std::vector<std::string> lastCandidates_; std::chrono::steady_clock::time_point lastStartAttempt_{}, lastCommitTime_{};
 };
 void Word::select(fcitx::InputContext *ic)const{engine_->choose(ic,index_,generation_);}
 class Factory:public fcitx::AddonFactory{public:fcitx::AddonInstance *create(fcitx::AddonManager *m)override{return new Engine(m->instance());}};
