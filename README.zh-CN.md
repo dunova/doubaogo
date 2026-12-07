@@ -8,7 +8,7 @@
 
 [English](README.md) | **简体中文**
 
-[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.0.0)
+[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.1.0)
 [![Tests](https://img.shields.io/badge/Tests-21%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#测试与验证)
 [![Fcitx 5.1+](https://img.shields.io/badge/Fcitx-5.1+-10B981?style=flat-square)](https://fcitx-im.org/)
 [![Wayland / X11](https://img.shields.io/badge/Session-Wayland%20%7C%20X11-0EA5E9?style=flat-square)](docs/architecture.md)
@@ -101,57 +101,37 @@ flowchart LR
 
 ## 快速开始
 
-Arch / Omarchy、Ubuntu 与 Fedora 完整依赖表、`innoextract` 构建指引及常见排障请查阅 [完整安装指南](docs/installation.md)。
+### 方式 A：一行命令全自动安装（零基础小白首选）
 
-### 1. 编译原生模块与 Windows RPC 宿主
-
-```bash
-git clone https://github.com/dunova/doubaogo.git
-cd doubaogo
-
-# 编译 Windows x64 RPC 宿主（MinGW-w64）
-mkdir -p build
-x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -Wno-cast-function-type -fno-tree-loop-distribute-patterns \
-  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe \
-  -lkernel32 -luser32 -ladvapi32
-
-# 编译 Fcitx 5 键盘插件（doubaoime.so）与 Wayland 语音胶囊（doubao-voice-overlay）
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
-```
-
-### 2. 提取官方豆包 0.9.2.7 运行时并安装服务
+支持 **Arch Linux / Omarchy**、**Ubuntu / Debian** 与 **Fedora**（`x86_64`）。无需手工编译或打补丁，直接复制运行下面这一行即可：
 
 ```bash
-# 请自行准备官方 DoubaoIME 0.9.2.7 安装包（scripts/prepare.py 会自动校验 SHA-256）
-python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
-python3 scripts/prepare.py init
-
-# 安装 Fcitx 5 插件、语音胶囊与 systemd 用户服务
-python3 scripts/install.py install --enable
-fcitx5 --replace -d
+curl -fsSL https://raw.githubusercontent.com/dunova/doubaogo/main/install.sh | bash
 ```
 
-### 3. 安装官方候选主题、语音适配器与 `fcitx5-vinput` 补丁
+这一行命令会自动完成全部配置：
+1. 自动识别系统发行版并补齐缺失依赖（`fcitx5`、`gtk4`、`gtk4-layer-shell`、`wine`、`xvfb`、`opus` 与中文字体）。
+2. 自动拉取带 SHA-256 校验的 Release 预编译产物（如当前系统 ABI 不匹配则自动回退本地源码编译）。
+3. 自动从字节跳动官方 CDN 拉取官方 `DoubaoIME 0.9.2.7` 安装包（严格校验 `sha256`）并初始化隔离 Wine 键盘运行时。
+4. 自动部署补丁版 `fcitx5-vinput`、1:1 官方深浅双色 ClassicUI 主题、零 Wine 语音适配器与 Wayland 底部胶囊。
+5. 自动备份原配置后无损写入 `classicui.conf`、`fcitx5/profile`、`vinput/config.json`，拉起全部用户服务并运行自检。
+
+常用维护命令：
 
 ```bash
-# 安装 1:1 官方浅色与深色 ClassicUI 主题
-mkdir -p ~/.local/share/fcitx5/themes
-cp -r themes/Doubao-Official-Light themes/Doubao-Official-Dark ~/.local/share/fcitx5/themes/
+# 只读环境体检（不修改任何文件）
+bash ~/.local/share/doubaogo/install.sh --doctor
 
-# 部署零 Wine 语音流式识别与智能整理适配器
-mkdir -p ~/.local/share/vinput/providers/doubaoime ~/.local/share/vinput/services
-install -m 644 voice/doubao_common.py ~/.local/share/vinput/providers/doubaoime/
-install -m 755 voice/streaming ~/.local/share/vinput/providers/doubaoime/streaming
-install -m 755 voice/organize ~/.local/share/vinput/services/doubaoime-organize
+# 默认启用官方浅色主题安装
+curl -fsSL https://raw.githubusercontent.com/dunova/doubaogo/main/install.sh | bash -s -- --theme light
 
-# 在上游 fcitx5-vinput 基线 5808fd0 上按序应用 0001..0003 补丁
-git clone https://github.com/xifan2333/fcitx5-vinput /tmp/fcitx5-vinput
-git -C /tmp/fcitx5-vinput checkout 5808fd0
-git -C /tmp/fcitx5-vinput am "$PWD"/patches/fcitx5-vinput/000*.patch
+# 无损卸载集成文件与服务（保留个人词库与 work 运行目录）
+bash ~/.local/share/doubaogo/install.sh --uninstall
 ```
 
-关于补丁版 `fcitx5-vinput` 编译参数、ClassicUI `EnableFractionalScale=False` 高分屏清晰度配置与用户服务管理，请见 [完整安装指南](docs/installation.md)。
+### 方式 B：Arch `PKGBUILD` 与手动源码构建
+
+Arch / Omarchy 用户亦可直接使用 [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) 打包安装（`makepkg -si && doubaogo-setup`）。完整离线安装包参数 `--installer`、各发行版依赖表与逐步手动编译说明请查阅 [完整安装指南](docs/installation.md)。
 
 ---
 
@@ -194,7 +174,7 @@ python3 scripts/headless.py --prefix keyboard -- python3 tests/integration_keybo
 - [架构与协议深度说明](docs/architecture.md)：双平面架构、`0.9.2.7` `rpc.dll` x64 ABI、D-Bus 信号规范与 ClassicUI 主题机制。
 - [完整安装指南](docs/installation.md)：Arch / Omarchy、Ubuntu、Fedora 依赖安装、`fcitx5-vinput` 补丁构建与常见故障排查。
 - [隐私、网络与隔离边界](docs/privacy.md)：外连域名说明、本地数据路径、凭据管理与安全边界。
-- [v1.0.0 发布说明](docs/releases/1.0.0.md) 与 [变更日志](CHANGELOG.md)。
+- [v1.1.0 发布说明](docs/releases/1.1.0.md)、[v1.0.0](docs/releases/1.0.0.md) 与 [变更日志](CHANGELOG.md)。
 - [贡献指南](CONTRIBUTING.md) 与 [第三方许可声明](THIRD_PARTY.md)。
 
 ---

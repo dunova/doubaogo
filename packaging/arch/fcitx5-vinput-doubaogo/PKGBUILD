@@ -1,0 +1,43 @@
+# Maintainer: DoubaoGO Contributors <https://github.com/dunova/doubaogo>
+pkgname=fcitx5-vinput-doubaogo
+pkgver=2.5.0
+pkgrel=1
+pkgdesc="Patched fcitx5-vinput with DoubaoGO Wayland overlay AudioLevel, Smart Undo, and stability fixes"
+arch=('x86_64')
+url="https://github.com/xifan2333/fcitx5-vinput"
+license=('GPL-3.0-only')
+depends=('curl' 'fcitx5' 'libarchive' 'libpulse' 'qt6-base' 'systemd-libs')
+makedepends=('git' 'cmake' 'gcc' 'pkgconf')
+provides=('fcitx5-vinput' 'fcitx5-vinput-lite-bin')
+conflicts=('fcitx5-vinput' 'fcitx5-vinput-bin' 'fcitx5-vinput-lite-bin')
+options=('!debug' '!strip')
+source=(
+  "fcitx5-vinput::git+https://github.com/xifan2333/fcitx5-vinput.git#commit=5808fd0"
+  "0001-feat-dictation.patch"
+  "0002-fix-dictation.patch"
+  "0003-feat-overlay-smart-undo-and-stability.patch"
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+  cd "$srcdir/fcitx5-vinput"
+  git -c user.name="DoubaoGO Builder" -c user.email="builder@doubaogo.local" am \
+    "$srcdir/0001-feat-dictation.patch" \
+    "$srcdir/0002-fix-dictation.patch" \
+    "$srcdir/0003-feat-overlay-smart-undo-and-stability.patch"
+}
+
+build() {
+  cmake -S "$srcdir/fcitx5-vinput" -B "$srcdir/build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DVINPUT_ENABLE_LOCAL_ASR=OFF \
+    -DVINPUT_ENABLE_WERROR=OFF \
+    -DVINPUT_ENABLE_LTO=OFF \
+    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF
+  cmake --build "$srcdir/build" -j"$(nproc)"
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+}

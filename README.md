@@ -8,7 +8,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.0.0)
+[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-4F84FF?style=flat-square)](https://github.com/dunova/doubaogo/releases/tag/v1.1.0)
 [![Tests](https://img.shields.io/badge/Tests-21%20Pytest%20%2B%2048%20CTest-10B981?style=flat-square)](#testing--verification)
 [![Fcitx 5.1+](https://img.shields.io/badge/Fcitx-5.1+-10B981?style=flat-square)](https://fcitx-im.org/)
 [![Wayland / X11](https://img.shields.io/badge/Session-Wayland%20%7C%20X11-0EA5E9?style=flat-square)](docs/architecture.md)
@@ -101,57 +101,37 @@ All figures below were measured on real `v1.0.0` workloads with `MemorySwapMax=0
 
 ## Quick Start
 
-Full dependency lists for **Arch / Omarchy**, **Ubuntu**, and **Fedora**, plus `innoextract` and troubleshooting, live in [docs/installation.md](docs/installation.md).
+### Option A: One-Line Installer (Recommended for Beginners)
 
-### 1. Build Native Components & Windows RPC Host
-
-```bash
-git clone https://github.com/dunova/doubaogo.git
-cd doubaogo
-
-# Compile Windows x64 RPC host (MinGW-w64)
-mkdir -p build
-x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -Wno-cast-function-type -fno-tree-loop-distribute-patterns \
-  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe \
-  -lkernel32 -luser32 -ladvapi32
-
-# Build Fcitx 5 keyboard addon (doubaoime.so) and Wayland voice overlay (doubao-voice-overlay)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
-```
-
-### 2. Extract Official DoubaoIME 0.9.2.7 & Install
+Supports **Arch Linux / Omarchy**, **Ubuntu / Debian**, and **Fedora** (`x86_64`). No manual compiling or patching required:
 
 ```bash
-# Supply your own official DoubaoIME 0.9.2.7 Windows installer (SHA-256 verified by prepare.py)
-python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
-python3 scripts/prepare.py init
-
-# Install Fcitx 5 addon, overlay binary, launchers, and systemd user units
-python3 scripts/install.py install --enable
-fcitx5 --replace -d
+curl -fsSL https://raw.githubusercontent.com/dunova/doubaogo/main/install.sh | bash
 ```
 
-### 3. Install Official ClassicUI Themes, Voice Adapters & `fcitx5-vinput` Patches
+What this single command automatically does for you:
+1. Detects your distro and installs missing runtime packages (`fcitx5`, `gtk4`, `gtk4-layer-shell`, `wine`, `xvfb`, `opus`, fonts).
+2. Fetches SHA-256 verified prebuilt Release binaries (falling back cleanly to source build if your distro ABI differs).
+3. Downloads ByteDance's official `DoubaoIME 0.9.2.7` Windows installer from ByteDance's official CDN (`sha256` verified) and initializes the isolated Wine keyboard runtime.
+4. Installs patched `fcitx5-vinput`, 1:1 Official Light/Dark ClassicUI themes, Zero-Wine voice adapters, and Wayland overlay.
+5. Safely backs up and updates `classicui.conf`, `fcitx5/profile`, `vinput/config.json`, enables all user services, and runs `--doctor`.
+
+Common maintenance commands after installation:
 
 ```bash
-# Install 1:1 Light & Dark ClassicUI themes
-mkdir -p ~/.local/share/fcitx5/themes
-cp -r themes/Doubao-Official-Light themes/Doubao-Official-Dark ~/.local/share/fcitx5/themes/
+# Run read-only health diagnostics
+bash ~/.local/share/doubaogo/install.sh --doctor
 
-# Install Zero-Wine voice streaming + organize adapters
-mkdir -p ~/.local/share/vinput/providers/doubaoime ~/.local/share/vinput/services
-install -m 644 voice/doubao_common.py ~/.local/share/vinput/providers/doubaoime/
-install -m 755 voice/streaming ~/.local/share/vinput/providers/doubaoime/streaming
-install -m 755 voice/organize ~/.local/share/vinput/services/doubaoime-organize
+# Light theme by default (instead of dark)
+curl -fsSL https://raw.githubusercontent.com/dunova/doubaogo/main/install.sh | bash -s -- --theme light
 
-# Apply DoubaoGO voice patch series (0001..0003) onto upstream fcitx5-vinput commit 5808fd0
-git clone https://github.com/xifan2333/fcitx5-vinput /tmp/fcitx5-vinput
-git -C /tmp/fcitx5-vinput checkout 5808fd0
-git -C /tmp/fcitx5-vinput am "$PWD"/patches/fcitx5-vinput/000*.patch
+# Cleanly uninstall integrated files and services (retains work/ & user dictionaries)
+bash ~/.local/share/doubaogo/install.sh --uninstall
 ```
 
-See [docs/installation.md](docs/installation.md) for building the patched `fcitx5-vinput` tree, setting ClassicUI `EnableFractionalScale=False`, and enabling the user services.
+### Option B: Arch Linux `PKGBUILD` / Manual Source Build
+
+Arch users can build cleanly with [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) (`makepkg -si && doubaogo-setup`). Full dependency tables, offline `--installer` flag, and step-by-step manual compilation instructions live in [docs/installation.md](docs/installation.md).
 
 ---
 
@@ -194,7 +174,7 @@ python3 scripts/headless.py --prefix keyboard -- python3 tests/integration_keybo
 - [Architecture & Protocol Reference](docs/architecture.md): Dual-plane design, `0.9.2.7` `rpc.dll` x64 ABI, D-Bus contracts, and ClassicUI theme mechanics.
 - [Installation Guide](docs/installation.md): Arch / Omarchy, Ubuntu, and Fedora setup, `fcitx5-vinput` patch build, systemd services, and troubleshooting.
 - [Privacy & Sandbox Boundaries](docs/privacy.md): Network endpoints, local state paths, credential storage, and process isolation guarantees.
-- [Release Notes (v1.0.0)](docs/releases/1.0.0.md) & [Changelog](CHANGELOG.md).
+- [Release Notes (v1.1.0)](docs/releases/1.1.0.md), [v1.0.0](docs/releases/1.0.0.md) & [Changelog](CHANGELOG.md).
 - [Contributing](CONTRIBUTING.md) & [Third-Party Notices](THIRD_PARTY.md).
 
 ---

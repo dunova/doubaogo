@@ -4,7 +4,45 @@ DoubaoGO targets **Linux x86_64** running **Fcitx 5.1+** under Wayland (Hyprland
 
 ---
 
-## 1. System Dependencies
+## 0. One-Line Installer (Recommended for Most Users)
+
+Run a single command to install dependencies, verified release binaries (with automatic source-build fallback), official ByteDance DoubaoIME `0.9.2.7` runtime, patched `fcitx5-vinput`, 1:1 themes, desktop config, and user services:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dunova/doubaogo/main/install.sh | bash
+```
+
+### Installer Flags
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--theme dark\|light` | `dark` | Select default ClassicUI theme (`Doubao-Official-Dark` or `Doubao-Official-Light`) |
+| `--installer PATH` | auto CDN | Supply a pre-downloaded `DoubaoIME_Installer_0.9.2.7_release.exe` offline |
+| `--no-voice` | off | Keyboard only; skip `fcitx5-vinput` installation |
+| `--source` | off | Force building all components locally from source instead of release bundles |
+| `--prefix PATH` | `~/.local` | User install prefix |
+| `--doctor` | off | Run read-only diagnostics without modifying files |
+| `--uninstall` | off | Stop user services and remove installed files cleanly |
+
+### Arch Linux / Omarchy `PKGBUILD` (AUR-Ready)
+
+Arch users can also build native system packages directly from [packaging/arch/PKGBUILD](../packaging/arch/PKGBUILD):
+
+```bash
+git clone https://github.com/dunova/doubaogo.git
+cd doubaogo/packaging/arch
+makepkg -si
+# Optional voice daemon package:
+cd fcitx5-vinput-doubaogo && cp ../../../patches/fcitx5-vinput/000*.patch . && makepkg -si
+# Finish per-user ByteDance runtime extraction and desktop config:
+doubaogo-setup
+```
+
+> **Note on official distro repositories vs AUR**: Official Arch `[extra]` / Debian / Ubuntu repositories accept packages maintained by distro maintainers rather than direct self-uploads, whereas community **AUR** accepts user-maintained `PKGBUILD` repos (`aur@aur.archlinux.org`). DoubaoGO ships complete `PKGBUILD` and `.SRCINFO` manifests under `packaging/arch/` ready to publish to AUR or build locally.
+
+---
+
+## 1. System Dependencies (Manual Source Build)
 
 ### Arch Linux / Omarchy
 
@@ -99,10 +137,8 @@ cmake --build build -j"$(nproc)"
 Obtain the official `DoubaoIME_Installer_0.9.2.7_release.exe` directly from ByteDance (expected SHA-256: `d777027cc822a67dac04ba502616f6e6216a54c06681e21f8f45ef0a89cec5db`).
 
 ```bash
-# Extract and verify rpc.dll SHA-256
-python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
-
-# Initialize isolated Wine prefix and smoke-test keyboard-host.exe
+# Automatic CDN download + SHA-256 verification (or pass --installer /path/to/exe)
+python3 scripts/prepare.py extract
 python3 scripts/prepare.py init
 ```
 
@@ -122,15 +158,18 @@ python3 scripts/prepare.py init --settings \
 # Preview install plan
 python3 scripts/install.py install --dry-run
 
-# Install files to ~/.local and enable systemd user units (add --settings if initialized above)
+# Install binaries, themes, Zero-Wine voice adapters, and systemd user units (add --settings if initialized above)
 python3 scripts/install.py install --enable
 
-# Install 1:1 Official Light and Dark ClassicUI themes
-mkdir -p ~/.local/share/fcitx5/themes
-cp -r themes/Doubao-Official-Light themes/Doubao-Official-Dark ~/.local/share/fcitx5/themes/
+# Safely configure ClassicUI, Fcitx 5 profile, and vinput/config.json (creates .bak backups before modifying)
+python3 scripts/install.py configure --theme dark
+
+# Verify full installation
+python3 scripts/install.py doctor
+fcitx5 --replace -d
 ```
 
-Configure `~/.config/fcitx5/conf/classicui.conf` for crisp 1:1 rendering:
+Manual `classicui.conf` reference (already applied by `install.py configure`):
 
 ```ini
 Theme=Doubao-Official-Light
@@ -149,13 +188,13 @@ fcitx5 --replace -d
 
 ## 5. Install Zero-Wine Voice Adapters & Patched `fcitx5-vinput`
 
-### 5.1 Deploy DoubaoGO Voice Adapters
+### 5.1 Deploy DoubaoGO Voice Adapters (Automated by `install.py install`)
 
 ```bash
-mkdir -p ~/.local/share/vinput/providers/doubaoime ~/.local/share/vinput/services
+mkdir -p ~/.local/share/vinput/providers/doubaoime ~/.local/share/vinput/adapters/doubaoime
 install -m 644 voice/doubao_common.py ~/.local/share/vinput/providers/doubaoime/doubao_common.py
 install -m 755 voice/streaming ~/.local/share/vinput/providers/doubaoime/streaming
-install -m 755 voice/organize ~/.local/share/vinput/services/doubaoime-organize
+install -m 755 voice/organize ~/.local/share/vinput/adapters/doubaoime/organize
 ```
 
 ### 5.2 Apply Patch Series (`0001..0003`) to Upstream `fcitx5-vinput`

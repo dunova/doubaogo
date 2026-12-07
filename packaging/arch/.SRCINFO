@@ -1,0 +1,28 @@
+pkgbase = doubaogo
+	pkgdesc = Linux Fcitx 5 DoubaoIME 0.9.2.7 neural keyboard and Zero-Wine Wayland voice input
+	pkgver = 1.1.0
+	pkgrel = 1
+	url = https://github.com/dunova/doubaogo
+	install = doubaogo.install
+	arch = x86_64
+	license = MIT
+	makedepends = git
+	makedepends = cmake
+	makedepends = gcc
+	makedepends = mingw-w64-gcc
+	makedepends = pkgconf
+	depends = fcitx5
+	depends = json-c
+	depends = gtk4
+	depends = gtk4-layer-shell
+	depends = opus
+	depends = wine
+	depends = xorg-server-xvfb
+	depends = python
+	depends = noto-fonts-cjk
+	optdepends = fcitx5-vinput-doubaogo: Patched voice input daemon with Wayland overlay and Smart Undo
+	optdepends = fcitx5-configtool: GUI configuration tool for Fcitx 5
+	source = doubaogo::git+https://github.com/dunova/doubaogo.git#tag=v1.1.0
+	sha256sums = SKIP
+
+pkgname = doubaogo

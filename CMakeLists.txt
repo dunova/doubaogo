@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(doubao_ime_linux VERSION 0.9.0 LANGUAGES C CXX)
+project(doubao_ime_linux VERSION 1.1.0 LANGUAGES C CXX)
 find_package(Fcitx5Core REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)

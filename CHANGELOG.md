@@ -2,6 +2,14 @@
 
 All notable changes to DoubaoGO are documented in this file.
 
+## 1.1.0 (2026-12-07)
+
+### Added
+- **Universal One-Line Beginner Installer (`install.sh`)**: Single command (`curl -fsSL https://raw.githubusercontent.com/dunova/doubaogo/main/install.sh | bash`) supporting Arch / Omarchy, Ubuntu / Debian, and Fedora, with SHA-256 verified prebuilt Release bundle download, automatic ABI check, transparent source-build fallback, `--doctor`, `--uninstall`, `--theme`, `--no-voice`, and `--source`.
+- **Official ByteDance `0.9.2.7` Auto-Download (`scripts/prepare.py`)**: Automatically fetches `DoubaoIME_Installer_0.9.2.7_release.exe` from ByteDance's official CDN with strict SHA-256 verification (`d777027...`) when `--installer` is omitted, while keeping `--installer` offline usage intact.
+- **Full-Stack Installer, Auto-Configurator & Health Doctor (`scripts/install.py`)**: Expanded `plan()` to deploy Official ClassicUI themes, `voice/` streaming and `:19283` Smart Organize adapters, `doubaoime-organize.service`, and extracted overlay PNG assets; added idempotent `configure` (backing up before edits and preserving `EnableFractionalScale=False`), `--reinstall`, and `doctor` diagnostics.
+- **Arch Linux Packaging (`packaging/arch/`)**: Added AUR-ready `PKGBUILD`, `.SRCINFO`, `doubaogo.install` (`doubaogo-setup`), and `fcitx5-vinput-doubaogo/PKGBUILD`, plus reproducible prebuilt GitHub Release bundles (`keyboard-host.exe`, `doubaogo-v1.1.0-arch-x86_64.tar.gz` including Inno Setup 6.7 capable `innoextract`, and `fcitx5-vinput-doubaogo-2.5.0-x86_64.pkg.tar.zst`).
+
 ## 1.0.0 (2026-12-07)
 
 ### Added
