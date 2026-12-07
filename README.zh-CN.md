@@ -8,7 +8,7 @@
 
 [English](README.md) | **简体中文**
 
-[![Release](https://img.shields.io/badge/release-v0.9.6-blue.svg)](https://github.com/dunova/doubaogo/releases)
+[![Release](https://img.shields.io/badge/release-v1.0.0-blue.svg)](https://github.com/dunova/doubaogo/releases)
 [![Fcitx 5](https://img.shields.io/badge/Fcitx-5.1+-green.svg)](https://fcitx-im.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-orange.svg)]()
 [![Voice](https://img.shields.io/badge/Voice-Zero--Wine%20Native-brightgreen.svg)]()
@@ -75,10 +75,11 @@
 git clone https://github.com/dunova/doubaogo.git
 cd doubaogo
 
-# 1. 编译 Fcitx 5 原生插件
-cmake -S . -B build/fcitx
-cmake --build build/fcitx -j$(nproc)
-python3 scripts/build_windows.py
+# 1. 编译 Fcitx 5 原生插件、Wayland 语音悬浮窗与 Windows 宿主进程
+x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -Wno-cast-function-type -fno-tree-loop-distribute-patterns \
+  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe -lkernel32 -luser32 -ladvapi32
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
 
 # 2. 提取并初始化官方 0.9.2.7 运行环境
 python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
@@ -91,7 +92,7 @@ python3 scripts/prepare.py init
 # 安装到当前用户环境 (~/.local/share/fcitx5)
 python3 scripts/install.py install
 systemctl --user daemon-reload
-systemctl --user enable --now doubao-keyboard.service
+systemctl --user enable --now doubao-keyboard.service doubao-voice-overlay.service
 
 # 重启 Fcitx 5 守护进程
 fcitx5 --replace -d
@@ -107,10 +108,11 @@ fcitx5 --replace -d
 |---|---|---|
 | **`Space`** 或 **`1-9`** | 提交首选词或对应数字候选词 | 键盘输入 |
 | **`-` / `=`** 或 **`PageUp` / `PageDown`** | 上一页 / 下一页候选词翻页 | 键盘输入 |
+| **`Ctrl + Shift + 1-9`** | 即时降权错误候选词并持久学习 | 键盘输入 |
 | **`Esc`** | 取消当前预编辑输入拼音 | 键盘输入 |
 | **`Shift`（单次轻点）** | 切换中文 / 英文输入状态（由 Fcitx 5 原生接管） | 键盘输入 |
-| **`Right Ctrl`（轻按一次）** | **开启语音听写**（实时在光标处流式行内显示文字草稿） | 语音 (`ClientPreedit`) |
-| **`Right Ctrl`（再次轻按）** | **结束语音听写**；豆包大模型去口癖润色并**直接平滑上屏** | 语音 + 豆包大模型 |
+| **`Right Ctrl`（轻按一次）** | **开启语音听写**（洁净行内草稿与底部原生 Wayland 声波胶囊） | 语音 (`ClientPreedit`) |
+| **`Right Ctrl`（再次轻按）** | **结束语音听写**；豆包大模型润色直接上屏（10 秒内按 `Ctrl+Z` 恢复原文） | 语音 + 豆包大模型 |
 | **`Right Alt`（长按）** | 按住说话，松手润色直接上屏 | 语音听写 |
 | **`Right Alt + Space`** | 双键开启免提持续语音听写模式 | 语音听写 |
 | **`Right Shift`** | 呼出语音快捷指令与配置面板 | 语音面板 |

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0 (2026-12-07)
+
+- **Overall Codebase Halved (-50.62%) with Zero Regression**: Removed 15 deprecated legacy voice and Wine-organize files, consolidated tooling scripts, extracted `voice/doubao_common.py` using OpenSSL EVP crypto, pushing streaming WS XOR masking to 184.78 MB/s and smart organize latency to ~400 ms warm.
+- **Native Wayland Voice Capsule (`overlay/doubao-voice-overlay.c`)**: Built a click-through C GTK4 + `gtk4-layer-shell` bottom-center capsule with 60fps Cyan-to-Blue `AudioLevel` waveform, official `organize_feather` / `organize_star` animation, `Ctrl+Z` restore toast, unfocused prompt, zero idle CPU usage, and daemon-exit auto-hide watchdog.
+- **Clean Inline Preedit, Smart `Ctrl+Z` Undo & Safe Voice Learning (`patches/fcitx5-vinput/0003-*.patch`)**: Hides all status text from `ClientPreedit` when the native capsule is active, adds 10-second `Ctrl+Z` Smart Undo back to raw ASR text, and persists twice-confirmed voice post-commit corrections asynchronously off the UI thread.
+- **1:1 Official Dark/Light Candidate Bar Themes (`themes/Doubao-Official-{Dark,Light}`)**: Derived from official `0.9.2.7` `bk_image_3.svg` and `#RRGGBBAA` color specs with `#151515` / `#FFFFFF` rounded cards, soft drop shadows, `#5B8CFF` / `#4F84FF` active pill, and `LabelTextSizeFactor=84` muted index digits.
+- **Keyboard Context Sync, Self-Learning & `Ctrl+Shift+1..9` Demotion**: Wired `RpcPipe_UpdateHostContextUtf8`, `RpcPipe_UploadModifyPair`, graceful `Q` `SaveUsrDict` shutdown, persistent `UserLearner` backspace-correction promotion, `Ctrl+Shift+1..9` immediate candidate demotion, 140 ms async cloud candidate refresh, and repaired poisoned `嘛` weights so `不是 + ma` reliably ranks `1吗` first.
+
 ## 0.9.6 — 2026-11-30
 
 - **Candidate Paging and Navigation Enhancements**: Added comprehensive support for Fcitx 5 global paging and cursor movement shortcuts, including `,` / `.`, `-` / `=`, `PageDown` / `PageUp`, and Arrow keys. Idle punctuation and navigation pass through natively with zero regression.

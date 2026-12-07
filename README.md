@@ -8,7 +8,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v0.9.6-blue.svg)](https://github.com/dunova/doubaogo/releases)
+[![Release](https://img.shields.io/badge/release-v1.0.0-blue.svg)](https://github.com/dunova/doubaogo/releases)
 [![Fcitx 5](https://img.shields.io/badge/Fcitx-5.1+-green.svg)](https://fcitx-im.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-orange.svg)]()
 [![Voice](https://img.shields.io/badge/Voice-Zero--Wine%20Native-brightgreen.svg)]()
@@ -75,10 +75,11 @@ By deeply integrating ByteDance's official **DoubaoIME 0.9.2.7** core engine wit
 git clone https://github.com/dunova/doubaogo.git
 cd doubaogo
 
-# 1. Compile Fcitx 5 native plugin
-cmake -S . -B build/fcitx
-cmake --build build/fcitx -j$(nproc)
-python3 scripts/build_windows.py
+# 1. Compile Fcitx 5 native plugin, Wayland voice overlay & Windows host
+x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -Wno-cast-function-type -fno-tree-loop-distribute-patterns \
+  -nostdlib -Wl,--entry=mainCRTStartup bridge/keyboard_host.c -o build/keyboard-host.exe -lkernel32 -luser32 -ladvapi32
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
 
 # 2. Extract and initialize official 0.9.2.7 runtime
 python3 scripts/prepare.py extract --installer /path/to/DoubaoIME_Installer_0.9.2.7_release.exe
@@ -91,7 +92,7 @@ python3 scripts/prepare.py init
 # Install to user directory (~/.local/share/fcitx5)
 python3 scripts/install.py install
 systemctl --user daemon-reload
-systemctl --user enable --now doubao-keyboard.service
+systemctl --user enable --now doubao-keyboard.service doubao-voice-overlay.service
 
 # Restart Fcitx 5 daemon
 fcitx5 --replace -d
@@ -107,10 +108,11 @@ Open the Fcitx 5 configuration utility (`fcitx5-configtool`) and add **"Doubao /
 |---|---|---|
 | **`Space`** or **`1-9`** | Commit selected or numbered candidate | Keyboard |
 | **`-` / `=`** or **`PageUp` / `PageDown`** | Previous / next candidate page | Keyboard |
+| **`Ctrl + Shift + 1-9`** | Demote misranked candidate immediately & persist learning | Keyboard |
 | **`Esc`** | Cancel active preedit buffer | Keyboard |
 | **`Shift` (Single tap)** | Toggle between Chinese and English mode | Keyboard |
-| **`Right Ctrl` (Single tap)** | **Start voice recording** (live inline streaming typing) | Voice (`ClientPreedit`) |
-| **`Right Ctrl` (Tap again)** | **Stop recording**; Doubao LLM auto-polishes text and **commits directly** | Voice + Doubao LLM |
+| **`Right Ctrl` (Single tap)** | **Start voice recording** (clean inline text + bottom Wayland wave capsule) | Voice (`ClientPreedit`) |
+| **`Right Ctrl` (Tap again)** | **Stop recording**; Doubao LLM auto-polishes text (`Ctrl+Z` restores raw ASR) | Voice + Doubao LLM |
 | **`Right Alt` (Hold)** | Hold-to-talk voice dictation | Voice |
 | **`Right Alt + Space`** | Hands-free continuous voice dictation | Voice |
 | **`Right Shift`** | Open voice command and configuration palette | Voice Panel |

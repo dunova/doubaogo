@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import asyncio, base64, ctypes, ctypes.util, hashlib, json, os, queue, secrets, signal, socket, ssl, struct, sys, threading, time, uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlparse
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from doubao_common import APP_KEY, DEFAULT_IDENTITY, apply_voice_corrections, ensure_identity, remove_trailing_punctuation
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+ENDPOINT = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws"
+MAX_BUFFER_BYTES = 3200000
+_XOR_TABLES: dict[int, bytes] = {}
+
+class OpusEncoder:
+    def __init__(self, bitrate: int = 32000):
+        env_lib = os.getenv("VINPUT_ASR_LIBOPUS_PATH", "").strip()
+        try: self.lib = ctypes.CDLL(env_lib or "libopus.so.0")
+        except OSError:
+            if env_lib or not (lib_path := ctypes.util.find_library("opus")):
+                raise RuntimeError("libopus is required for speech_opus") from None
+            self.lib = ctypes.CDLL(lib_path)
+        vp, ci = ctypes.c_void_p, ctypes.c_int
+        self.lib.opus_encoder_create.argtypes, self.lib.opus_encoder_create.restype = [ci, ci, ci, ctypes.POINTER(ci)], vp
+        self.lib.opus_encoder_ctl.argtypes, self.lib.opus_encoder_ctl.restype = [vp, ci], ci
+        self.lib.opus_encode.argtypes = [vp, ctypes.POINTER(ctypes.c_int16), ci, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int32]
+        self.lib.opus_encode.restype, self.lib.opus_encoder_destroy.argtypes = ctypes.c_int32, [vp]
+        self._in_type, self._out_buf, err = ctypes.c_int16 * 160, (ctypes.c_ubyte * 1275)(), ci()
+        self.handle = self.lib.opus_encoder_create(16000, 1, 2049, ctypes.byref(err))
+        if not self.handle or err.value: raise RuntimeError(f"Opus encoder creation failed: {err.value}")
+        try:
+            for req, val in ((4006, 0), (4002, bitrate), (4040, 5003)):
+                if (code := self.lib.opus_encoder_ctl(self.handle, req, ci(val))):
+                    raise RuntimeError(f"Opus configuration failed: {code}")
+        except BaseException:
+            self.close(); raise
+    def encode(self, pcm: bytes) -> bytes:
+        if not self.handle: raise RuntimeError("Opus encoder is closed")
+        if len(pcm) != 320: raise ValueError("Opus frame must contain exactly 160 samples (10 ms)")
+        length = self.lib.opus_encode(self.handle, self._in_type.from_buffer_copy(pcm), 160, self._out_buf, 1275)
+        if length < 0: raise RuntimeError(f"Opus encoding failed: {length}")
+        return ctypes.string_at(self._out_buf, length)
+    def close(self) -> None:
+        if self.handle: self.lib.opus_encoder_destroy(self.handle); self.handle = None
+
+def encode_varint(value: int) -> bytes:
+    if value < 0: value += 1 << 64
+    out = bytearray()
+    while True:
+        byte, value = value & 0x7F, value >> 7
+        out.append(byte | 0x80 if value else byte)
+        if not value: return bytes(out)
+
+def decode_varint(data: bytes, idx: int) -> tuple[int, int]:
+    shift = val = 0
+    while True:
+        if idx >= len(data): raise ValueError("Unexpected end of protobuf varint.")
+        b = data[idx]; idx += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80): return val, idx
+        shift += 7
+        if shift >= 64: raise ValueError("Protobuf varint is too long.")
+
+def _pb_bytes(num: int, val: bytes) -> bytes:
+    return encode_varint((num << 3) | 2) + encode_varint(len(val)) + val
+
+def parse_protobuf_fields(data: bytes) -> dict[int, Any]:
+    fields: dict[int, Any] = {}
+    idx = 0
+    while idx < len(data):
+        key, idx = decode_varint(data, idx)
+        num, wire = key >> 3, key & 0x07
+        if wire == 0:
+            val, idx = decode_varint(data, idx)
+        elif wire in (1, 5):
+            step = 8 if wire == 1 else 4
+            if idx + step > len(data): raise ValueError("Unexpected end of fixed field.")
+            val, idx = data[idx : idx + step], idx + step
+        elif wire == 2:
+            n, idx = decode_varint(data, idx)
+            if idx + n > len(data): raise ValueError("Unexpected end of length-delimited field.")
+            val, idx = data[idx : idx + n], idx + n
+        else:
+            raise ValueError(f"Unsupported protobuf wire type: {wire}")
+        fields[num] = val
+    return fields
+
+def _encode_ws_req(event: str, task_id: str, appkey: str, payload: str = "", audio: bytes = b"", seq: int = 0) -> bytes:
+    parts = [_pb_bytes(n, v.encode("utf-8")) for n, v in ((2, appkey), (3, "ASR"), (5, event), (6, payload), (8, task_id)) if v]
+    if audio: parts.append(_pb_bytes(7, audio))
+    if seq: parts.append(encode_varint((9 << 3) | 0) + encode_varint(seq))
+    return b"".join(parts)
+
+def _decode_ws_resp(data: bytes) -> tuple[str, str, int, str, str, int]:
+    f = parse_protobuf_fields(data)
+    s = lambda n: v.decode("utf-8", errors="replace") if isinstance(v := f.get(n, b""), bytes) else (str(v) if isinstance(v, int) else "")
+    i = lambda n: v if isinstance(v := f.get(n, 0), int) else 0
+    return s(1), s(4), i(5), s(6), s(7), i(9)
+
+def _xor_table(byte_val: int) -> bytes:
+    if (table := _XOR_TABLES.get(byte_val)) is None:
+        table = _XOR_TABLES[byte_val] = bytes(i ^ byte_val for i in range(256))
+    return table
+
+def _xor_mask(data: bytes, mask_key: bytes) -> bytes:
+    if not data: return b""
+    out = bytearray(data)
+    out[0::4] = out[0::4].translate(_xor_table(mask_key[0]))
+    out[1::4] = out[1::4].translate(_xor_table(mask_key[1]))
+    out[2::4] = out[2::4].translate(_xor_table(mask_key[2]))
+    out[3::4] = out[3::4].translate(_xor_table(mask_key[3]))
+    return bytes(out)
+
+class WebSocketClient:
+    def __init__(self, url: str, headers: dict[str, str], timeout: float) -> None:
+        p = urlparse(url)
+        if p.scheme not in {"ws", "wss"} or not p.hostname: raise ValueError("Invalid WebSocket URL.")
+        self.host, self.port = p.hostname, p.port or (443 if p.scheme == "wss" else 80)
+        self.path = (p.path or "/") + (f"?{p.query}" if p.query else "")
+        self.scheme, self.timeout, self.headers = p.scheme, timeout, headers
+        self.response_headers: dict[str, str] = {}
+        self._buf, self._closed, self._send_lock = b"", False, threading.Lock()
+        self.socket = self._connect()
+    def _connect(self) -> socket.socket:
+        raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        raw.settimeout(self.timeout)
+        try: raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError: pass
+        sock = raw
+        try:
+            if self.scheme == "wss": sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
+            key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            req_lines = [f"GET {self.path} HTTP/1.1", f"Host: {self.host}:{self.port}", "Upgrade: websocket",
+                         "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13",
+                         *(f"{k}: {v}" for k, v in self.headers.items())]
+            sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8"))
+            data = bytearray()
+            while b"\r\n\r\n" not in data:
+                if not (chunk := sock.recv(4096)): raise RuntimeError("WebSocket handshake failed: empty response.")
+                data.extend(chunk)
+                if len(data) > 65536: raise RuntimeError("WebSocket handshake failed: response too large.")
+            resp, self._buf = bytes(data).split(b"\r\n\r\n", 1)
+            lines = resp.decode("utf-8", errors="replace").split("\r\n")
+            hdrs = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in (ln.split(":", 1),)}
+            if not lines or "101" not in lines[0]:
+                status = lines[0] if lines else "invalid response"
+                details = [f"WebSocket handshake failed: {status}",
+                           *(f"{lbl}={hdrs[h]}" for h, lbl in (("x-tt-logid", "log_id"), ("x-api-connect-id", "connect_id")) if h in hdrs)]
+                if " 403" in f" {status} ": details.append("Doubao IME rejected the anonymous WebSocket handshake")
+                raise RuntimeError(", ".join(details))
+            expected = base64.b64encode(hashlib.sha1((key + GUID).encode("utf-8")).digest()).decode("ascii")
+            if hdrs.get("sec-websocket-accept") != expected: raise RuntimeError("WebSocket handshake failed: invalid Sec-WebSocket-Accept header.")
+            self.response_headers = hdrs
+            return sock
+        except BaseException:
+            sock.close(); raise
+    def close(self) -> None:
+        self._closed = True
+        try: self.socket.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        self.socket.close()
+    def send_binary(self, payload: bytes) -> None: self._send_frame(0x2, payload)
+    def recv_message(self) -> tuple[int, bytes] | None:
+        frags, cur_op = bytearray(), None
+        while (frame := self._recv_frame()) is not None:
+            op, payload, fin = frame
+            if op == 0x8: self._closed = True; return None
+            if op == 0x9: self._send_frame(0xA, payload); continue
+            if op not in {0x0, 0x1, 0x2}: continue
+            if op in {0x1, 0x2}: cur_op, frags = op, bytearray(payload)
+            elif cur_op is not None: frags.extend(payload)
+            else: continue
+            if len(frags) > 4 * 1024 * 1024: raise ValueError("WebSocket message exceeds 4 MB")
+            if fin: return cur_op, bytes(frags)
+        return None
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed: raise ConnectionError("WebSocket connection is closed")
+        mask_key, n = secrets.token_bytes(4), len(payload)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        if n < 126: hdr.append(0x80 | n)
+        elif n < (1 << 16): hdr.extend([0x80 | 126, *struct.pack("!H", n)])
+        else: hdr.extend([0x80 | 127, *struct.pack("!Q", n)])
+        wire = bytes(hdr) + mask_key + _xor_mask(payload, mask_key)
+        with self._send_lock: self.socket.sendall(wire)
+    def _recv_frame(self) -> tuple[int, bytes, bool] | None:
+        if (hdr := self._recv_exact(2)) is None: return None
+        fin, op, masked, n = bool(hdr[0] & 0x80), hdr[0] & 0x0F, bool(hdr[1] & 0x80), hdr[1] & 0x7F
+        if n in (126, 127):
+            if (raw := self._recv_exact(2 if n == 126 else 8)) is None: return None
+            n = struct.unpack("!H" if n == 126 else "!Q", raw)[0]
+        if n > 4 * 1024 * 1024: raise ValueError("WebSocket frame exceeds 4 MB")
+        mask_key = self._recv_exact(4) if masked else b""
+        if mask_key is None or (payload := self._recv_exact(n)) is None: return None
+        return op, (_xor_mask(payload, mask_key) if masked else payload), fin
+    def _recv_exact(self, size: int) -> bytes | None:
+        while len(self._buf) < size:
+            if not (chunk := self.socket.recv(4096)):
+                if not self._buf and size > 0: return None
+                raise RuntimeError("WebSocket connection closed unexpectedly.")
+            self._buf += chunk
+        data, self._buf = self._buf[:size], self._buf[size:]
+        return data
+
+@asynccontextmanager
+async def connect_ws(url: str, headers: dict[str, str], timeout: float):
+    client: WebSocketClient | None = None
+    abandoned, send_q = threading.Event(), queue.Queue(maxsize=256)
+    sender_t = receiver_t = None
+    def open_conn():
+        nonlocal client
+        client = WebSocketClient(url, headers, timeout); client.socket.settimeout(None)
+        if abandoned.is_set(): client.close(); raise ConnectionError("Connection cancelled")
+        return client
+    def resolve(fut: asyncio.Future[Any], err: BaseException | None) -> None:
+        if not fut.done(): fut.set_result(None) if err is None else fut.set_exception(err)
+    class Connection:
+        def __init__(self, ws: WebSocketClient, loop: asyncio.AbstractEventLoop):
+            self.client, self._loop, self._recv_q = ws, loop, asyncio.Queue()
+        def _sender_loop(self) -> None:
+            while (item := send_q.get()) is not None:
+                payload, fut = item; err = None
+                try: self.client.send_binary(payload)
+                except BaseException as exc: err = exc
+                try: self._loop.call_soon_threadsafe(resolve, fut, err)
+                except RuntimeError: pass
+        def _receiver_loop(self) -> None:
+            try:
+                while (msg := self.client.recv_message()) is not None:
+                    self._loop.call_soon_threadsafe(self._recv_q.put_nowait, ("msg", msg))
+                self._loop.call_soon_threadsafe(self._recv_q.put_nowait, ("eof", None))
+            except BaseException as exc:
+                try: self._loop.call_soon_threadsafe(self._recv_q.put_nowait, ("err", exc))
+                except RuntimeError: pass
+        async def send(self, data: bytes) -> None:
+            if self.client._closed: raise ConnectionError("WebSocket connection is closed")
+            fut: asyncio.Future[None] = self._loop.create_future()
+            try: send_q.put_nowait((data, fut))
+            except queue.Full: raise ConnectionError("WebSocket send queue is full") from None
+            await fut
+        async def recv(self) -> bytes:
+            kind, value = await self._recv_q.get()
+            if kind == "err": raise value
+            if kind == "eof": raise ConnectionError("WebSocket closed before final result")
+            if value[0] != 2: raise ValueError("Expected a binary WebSocket message")
+            return value[1]
+    try:
+        conn = Connection(await asyncio.to_thread(open_conn), asyncio.get_running_loop())
+        sender_t = threading.Thread(target=conn._sender_loop, name="ws-sender", daemon=True)
+        receiver_t = threading.Thread(target=conn._receiver_loop, name="ws-receiver", daemon=True)
+        sender_t.start(); receiver_t.start()
+        yield conn
+    finally:
+        abandoned.set()
+        if client is not None: client.close()
+        while True:
+            try: send_q.put_nowait(None); break
+            except queue.Full:
+                try: send_q.get_nowait()
+                except queue.Empty: break
+        for t in (sender_t, receiver_t):
+            if t is not None: t.join(timeout=0.2)
+
+class TranscriptState:
+    def __init__(self):
+        self.committed = self.text = self.current = ""
+        self.finished = False
+
+    def apply(self, text: str, finished: bool) -> str | None:
+        if (not text and not finished) or (finished and self.finished and text == self.current):
+            return None
+        self.text, self.current, self.finished = self.committed + text, text, finished
+        if finished: self.committed = self.text
+        return self.text
+
+def _parse_update(payload_str: str) -> tuple[str, bool] | None:
+    if not payload_str: return None
+    body = json.loads(payload_str)
+    if not isinstance(body, dict): raise ValueError("ASR payload must be a JSON object")
+    results = body.get("results", [])
+    if results is None: return None
+    if not isinstance(results, list): raise ValueError("ASR results must be an array")
+    if not results or not isinstance(results[0], dict) or not isinstance(results[0].get("text"), str):
+        return None
+    return results[0]["text"], bool(results[0].get("is_vad_finished"))
+
+async def transcribe_stream(source, device_id: str, install_id: str, response_timeout: float, on_update, on_start) -> str:
+    task_id = str(uuid.uuid4())
+    query = {"device_id": device_id, "aid": "401734", **({"iid": install_id} if install_id else {})}
+    headers = {"proto-version": "v2", "sdk-version": "2", "x-custom-keepalive": "true"}
+    async with connect_ws(ENDPOINT + "?" + urlencode(query), headers, 4.0) as ws:
+        async def send(event: str, *, payload: dict | None = None, audio: bytes = b"", seq: int = 0):
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) if payload is not None else ""
+            await ws.send(_encode_ws_req(event, task_id, APP_KEY if event != "TaskRequest" else "", body, audio, seq))
+        async def receive() -> tuple[str, str, int, str, str, int]:
+            while True:
+                r = _decode_ws_resp(await ws.recv())
+                if r[1] in {"SessionFailed", "TaskFailed"}: raise RuntimeError(f"{r[1]}: {r[2]} {r[3]}")
+                if (r[0] and r[0] != task_id) or r[1] == "Pong": continue
+                if r[1] == "Ping": await send("Pong"); continue
+                return r
+        async def wait_for(event: str):
+            deadline = asyncio.get_running_loop().time() + response_timeout
+            while True:
+                if (rem := deadline - asyncio.get_running_loop().time()) <= 0: raise TimeoutError(f"Timed out waiting for {event}")
+                if (r := await asyncio.wait_for(receive(), rem))[1] == event: return r
+        await send("StartTask"); await wait_for("TaskStarted")
+        extra = {"enable_punctuation": True, "enable_asr_twopass": True, "enable_asr_threepass": True,
+                 "end_smooth_window_ms": 800, "did": device_id, "app_name": "oime", "app_version": "1.5.1"}
+        session_ready, audio_finished, transcript = asyncio.Event(), False, TranscriptState()
+        iterator, encoder = source.__aiter__(), OpusEncoder(32000)
+        async def send_audio():
+            nonlocal audio_finished
+            pending, seq = bytearray(), 0
+            try:
+                async def push(raw: bytes):
+                    nonlocal seq; seq += 1
+                    await send("TaskRequest", audio=encoder.encode(raw.ljust(320, b"\0")), seq=seq,
+                               payload={"extra": {}, "timestamp_ms": int(time.time() * 1000)})
+                async for chunk in iterator:
+                    await session_ready.wait()
+                    if not isinstance(chunk, bytes) or len(chunk) % 2: raise ValueError("Live PCM chunks must be even-length bytes")
+                    pending.extend(chunk)
+                    while len(pending) >= 320:
+                        frame = bytes(pending[:320]); del pending[:320]; await push(frame)
+                if pending: await push(bytes(pending)); pending.clear()
+                if seq == 0:
+                    try: await asyncio.wait_for(session_ready.wait(), min(2.0, response_timeout))
+                    except TimeoutError: pass
+                audio_finished = True; await send("FinishSession")
+            finally: encoder.close()
+        sender_task = asyncio.create_task(send_audio())
+        try:
+            while not audio_finished:
+                session_ready.clear()
+                await send("StartSession", payload={"audio_info": {"sample_rate": 16000, "channel": 1, "format": "speech_opus"}, "extra": extra})
+                await wait_for("SessionStarted"); on_start(); session_ready.set()
+                while True:
+                    if audio_finished and sender_task.done():
+                        try: r = await asyncio.wait_for(receive(), response_timeout)
+                        except TimeoutError: break
+                    else: r = await receive()
+                    if (upd := _parse_update(r[4])) is not None and (text := transcript.apply(*upd)) is not None: on_update(text)
+                    if r[1] in {"SessionFinished", "TaskFinished"}: session_ready.clear(); break
+            await sender_task; await send("FinishTask"); await wait_for("TaskFinished")
+            return transcript.text
+        finally:
+            if not sender_task.done():
+                sender_task.cancel()
+                try: await sender_task
+                except asyncio.CancelledError: pass
+            if (close := getattr(iterator, "aclose", None)) is not None: await close()
+
+class AudioInput:
+    def __init__(self):
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=1001)
+        self.buffered, self.finish_deadline, self.cancelled, self.changed = 0, None, False, asyncio.Event()
+    def finish(self, grace: float) -> None:
+        if self.finish_deadline is None:
+            self.finish_deadline = asyncio.get_running_loop().time() + grace
+            self.queue.put_nowait(None); self.changed.set()
+    async def read(self, lines, grace: float) -> None:
+        async for line in lines:
+            if not line.strip(): continue
+            msg = json.loads(line)
+            if not isinstance(msg, dict): raise ValueError("Provider input must be a JSON object")
+            kind = msg.get("type")
+            if kind == "cancel": self.cancelled = True; self.changed.set(); return
+            if kind == "finish": self.finish(grace)
+            elif kind == "audio":
+                if self.finish_deadline is not None: raise ValueError("Audio received after finish")
+                audio = base64.b64decode(msg["audio_base64"], validate=True)
+                if len(audio) % 2: raise ValueError("PCM must contain complete 16-bit samples")
+                if audio:
+                    if self.buffered + len(audio) > MAX_BUFFER_BYTES or self.queue.qsize() >= 1000:
+                        raise ValueError("Audio buffer exceeded 10 seconds while the provider was unavailable")
+                    self.buffered += len(audio); self.queue.put_nowait(audio)
+                if msg.get("commit") is True: self.finish(grace)
+            else: raise ValueError(f"Unsupported provider input: {kind}")
+        self.finish(grace)
+    async def chunks(self):
+        while (item := await self.queue.get()) is not None:
+            self.buffered -= len(item); yield item
+
+async def run_provider(lines, emit, *, identity_path=DEFAULT_IDENTITY, finish_grace=9.0, no_trailing_punctuation=False):
+    if not 0 < finish_grace <= 9:
+        raise ValueError("Finish grace must be greater than zero and at most 9 seconds")
+    audio = AudioInput()
+    on_partial = lambda t: emit({"type": "partial", "text": remove_trailing_punctuation(t) if no_trailing_punctuation else t}) if t else None
+    async def recognize():
+        state = await asyncio.to_thread(ensure_identity, identity_path)
+        return await transcribe_stream(audio.chunks(), str(state["device_id"]), str(state["install_id"]), finish_grace,
+                                       on_partial, lambda: emit({"type": "session_started", "session_id": str(uuid.uuid4())}))
+    reader, recognition, changed = (asyncio.create_task(c) for c in (audio.read(lines, finish_grace), recognize(), audio.changed.wait()))
+    try:
+        while True:
+            tasks = {recognition, *(t for t in (reader, changed) if not t.done())}
+            timeout = None if audio.finish_deadline is None else audio.finish_deadline - asyncio.get_running_loop().time()
+            if timeout is not None and timeout <= 0: raise TimeoutError("Timed out waiting for the final transcript")
+            done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not done: raise TimeoutError("Timed out waiting for the final transcript")
+            if reader.done(): await reader
+            if audio.cancelled: return 0
+            if recognition in done:
+                text = apply_voice_corrections(await recognition)
+                if no_trailing_punctuation: text = remove_trailing_punctuation(text)
+                if not text: return 0
+                emit({"type": "final", "text": text})
+                return 0
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        emit({"type": "error", "message": f"{type(error).__name__}: {error}"})
+        return 1
+    finally:
+        for task in (reader, recognition, changed): task.cancel()
+        await asyncio.gather(reader, recognition, changed, return_exceptions=True)
+        emit({"type": "closed"})
+
+async def stdin_lines():
+    reader = asyncio.StreamReader(limit=1_000_000)
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    try:
+        while line := await reader.readline(): yield line
+    finally:
+        transport.close()
+
+def main():
+    identity = Path(os.getenv("VINPUT_ASR_CREDENTIAL_PATH") or DEFAULT_IDENTITY)
+    grace = float(os.getenv("VINPUT_ASR_FINISH_GRACE_SECS") or "9")
+    no_trailing = (os.getenv("VINPUT_ASR_NO_TRAILING_PUNCTUATION") or "").lower() in {"1", "true", "yes"}
+    if len(sys.argv) > 1:
+        import argparse
+        p = argparse.ArgumentParser(description="Doubao IME streaming provider")
+        p.add_argument("--identity", type=Path, default=identity)
+        p.add_argument("--finish-grace", type=float, default=grace)
+        p.add_argument("--no-trailing-punctuation", action="store_true", default=no_trailing)
+        p.add_argument("--scene", default="")
+        args = p.parse_args()
+        identity, grace, no_trailing = args.identity, args.finish_grace, args.no_trailing_punctuation
+    if not 0 < grace <= 9: raise SystemExit("finish grace must be greater than zero and at most 9 seconds")
+    async def run():
+        task = asyncio.current_task(); assert task is not None
+        for sig in (signal.SIGTERM, signal.SIGINT): asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
+        return await run_provider(stdin_lines(), lambda ev: print(json.dumps(ev, ensure_ascii=False), flush=True),
+                                  identity_path=identity, finish_grace=grace, no_trailing_punctuation=no_trailing)
+    try: raise SystemExit(asyncio.run(run()))
+    except (KeyboardInterrupt, asyncio.CancelledError): raise SystemExit(130) from None
+
+if __name__ == "__main__":
+    main()

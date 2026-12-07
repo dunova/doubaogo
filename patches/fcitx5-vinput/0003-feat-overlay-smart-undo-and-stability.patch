@@ -1,0 +1,2556 @@
+From de730008604e2956e2c9895db782db60965999ec Mon Sep 17 00:00:00 2001
+From: dunova <dunova88@gmail.com>
+Date: Mon, 7 Dec 2026 15:05:42 +0800
+Subject: [PATCH] feat: native overlay AudioLevel/OverlayNotice, Smart Ctrl+Z
+ Undo & async edit learning
+
+---
+ src/addon/core/vinput.cpp                     |  86 +-
+ src/addon/core/vinput.h                       |  54 +-
+ src/addon/dbus/vinput_dbus.cpp                | 787 +++++++++++++++---
+ src/addon/input/vinput_keyevent.cpp           | 125 ++-
+ src/common/dbus/dbus_interface.h              |   3 +
+ .../backends/command_streaming_backend.cpp    |  14 +-
+ .../asr/runtime/async_recognition_session.cpp |  45 +-
+ src/daemon/asr/runtime/recognition_contract.h |   1 +
+ src/daemon/audio/audio_capture.cpp            |   9 +-
+ src/daemon/postprocess/post_processor.cpp     |  25 +-
+ .../runtime/daemon_runtime_controller.cpp     |  34 +
+ .../runtime/daemon_runtime_controller.h       |   3 +
+ src/daemon/runtime/dbus_service.cpp           |  38 +
+ src/daemon/runtime/dbus_service.h             |  13 +-
+ tests/CMakeLists.txt                          |   1 +
+ tests/test_addon_mouse_safety.cpp             | 467 +++++++++++
+ tests/test_command_streaming.cpp              |  37 +-
+ tests/test_post_processor.cpp                 |  31 +
+ 18 files changed, 1625 insertions(+), 148 deletions(-)
+ create mode 100644 tests/test_addon_mouse_safety.cpp
+
+diff --git a/src/addon/core/vinput.cpp b/src/addon/core/vinput.cpp
+index 7455ff0..3ac5f40 100644
+--- a/src/addon/core/vinput.cpp
++++ b/src/addon/core/vinput.cpp
+@@ -172,7 +172,6 @@ VinputEngine::VinputEngine(fcitx::Instance* instance) : instance_(instance) {
+       [this](fcitx::Event& event) {
+         auto& icEvent = dynamic_cast<fcitx::InputContextEvent&>(event);
+         auto* ic = icEvent.inputContext();
+-        ic->setCapabilityFlags(ic->capabilityFlags() | fcitx::CapabilityFlag::SurroundingText);
+         rememberInputContext(ic);
+       }));
+ 
+@@ -184,7 +183,9 @@ VinputEngine::VinputEngine(fcitx::Instance* instance) : instance_(instance) {
+                               if (session_ && session_->ic == ic) {
+                                 if (session_->phase == Session::Phase::PendingStart ||
+                                     session_->phase == Session::Phase::Recording ||
++                                    session_->phase == Session::Phase::Inferring ||
+                                     session_->phase == Session::Phase::Postprocessing) {
++                                  suppress_orphan_results_until_idle_ = true;
+                                   callCancelOperation(false);
+                                 }
+                                 session_.reset();
+@@ -209,6 +210,18 @@ VinputEngine::VinputEngine(fcitx::Instance* instance) : instance_(instance) {
+                               if (context_buffer_ic_ == ic) {
+                                 flushContextBuffer();
+                               }
++                              if (smart_undo_ && smart_undo_->ic == ic) {
++                                smart_undo_.reset();
++                              }
++                              if (smart_undo_recommit_ic_.get() == ic) {
++                                if (smart_undo_recommit_timer_) {
++                                  smart_undo_recommit_timer_->setEnabled(false);
++                                }
++                                smart_undo_recommit_ic_.unwatch();
++                              }
++                              if (last_voice_commit_ && last_voice_commit_->ic == ic) {
++                                last_voice_commit_.reset();
++                              }
+                             }));
+ 
+   eventHandlers_.emplace_back(
+@@ -223,17 +236,65 @@ VinputEngine::VinputEngine(fcitx::Instance* instance) : instance_(instance) {
+                                 held_key_sym_.reset();
+                                 held_role_ = HotkeyRole::None;
+                                 chord_interrupted_ = true;
++                                if (last_voice_commit_ && last_voice_commit_->ic == ic) {
++                                  last_voice_commit_.reset();
++                                }
+                                 if (session_ && session_->ic == ic) {
+                                   if (session_->stop_on_release) {
++                                    absorbSpokenPreeditOnDisruption(ic, /*is_focus_out=*/true);
++                                    suppress_orphan_results_until_idle_ = true;
+                                     callCancelOperation(false);
+                                     finishFrontendSession(ic);
+                                     clearVoicePresentation(ic);
+                                     chord_interrupted_ = true;
++                                  } else {
++                                    // Tap mode: absorb any implicitly committed inline preedit
++                                    // and keep recording/inferring alive across window switches.
++                                    absorbSpokenPreeditOnDisruption(ic, /*is_focus_out=*/true);
++                                    session_->focused_out = true;
++                                    clearVoicePresentation(ic);
+                                   }
+                                 }
+                               }
+                             }));
+ 
++  eventHandlers_.emplace_back(
++      instance_->watchEvent(fcitx::EventType::InputContextFocusIn,
++                            fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event& event) {
++                              if (auto* icEvent = dynamic_cast<fcitx::InputContextEvent*>(&event)) {
++                                auto* ic = icEvent->inputContext();
++                                if (ic == nullptr) {
++                                  return;
++                                }
++                                rememberInputContext(ic);
++                                if (session_ && !session_->stop_on_release) {
++                                  if (session_->ic != ic) {
++                                    session_->preedit_disrupted = true;
++                                  }
++                                  session_->ic = ic;
++                                  session_->focused_out = false;
++                                  status_ic_ = ic;
++                                }
++                              }
++                            }));
++
++  eventHandlers_.emplace_back(
++      instance_->watchEvent(fcitx::EventType::InputContextReset,
++                            fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event& event) {
++                              if (auto* icEvent = dynamic_cast<fcitx::InputContextEvent*>(&event)) {
++                                auto* ic = icEvent->inputContext();
++                                if (ic == nullptr) {
++                                  return;
++                                }
++                                if (last_voice_commit_ && last_voice_commit_->ic == ic) {
++                                  last_voice_commit_.reset();
++                                }
++                                if (session_ && session_->ic == ic) {
++                                  absorbSpokenPreeditOnDisruption(ic, /*is_focus_out=*/false);
++                                }
++                              }
++                            }));
++
+   eventHandlers_.emplace_back(
+       instance_->watchEvent(fcitx::EventType::InputContextCommitString,
+                             fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event& event) {
+@@ -254,6 +315,8 @@ VinputEngine::~VinputEngine() {
+   flushContextBuffer();
+   context_writer_.reset(); // Persist all queued entries before addon teardown.
+   context_flush_timer_.reset();
++  smart_undo_recommit_timer_.reset();
++  smart_undo_recommit_ic_.unwatch();
+   status_sync_event_.reset();
+   status_poll_gate_.Cancel();
+   pending_status_call_slot_.reset();
+@@ -262,6 +325,8 @@ VinputEngine::~VinputEngine() {
+ 
+   pending_stop_call_slot_.reset();
+   pending_start_call_slot_.reset();
++  overlay_has_owner_call_slot_.reset();
++  overlay_owner_slot_.reset();
+ 
+   status_slot_.reset();
+   partial_slot_.reset();
+@@ -343,6 +408,19 @@ VinputEngine::resolveFrontendInputContext(fcitx::InputContext* fallback_ic) cons
+   return last_active_ic_;
+ }
+ 
++fcitx::InputContext* VinputEngine::resolveCommitInputContext() const {
++  if (instance_ != nullptr) {
++    if (auto* focused_ic = instance_->lastFocusedInputContext();
++        focused_ic != nullptr && focused_ic->hasFocus()) {
++      return focused_ic;
++    }
++  }
++  if (session_ && session_->ic != nullptr && session_->ic->hasFocus()) {
++    return session_->ic;
++  }
++  return nullptr;
++}
++
+ void VinputEngine::appendContextEntry(const std::string& text, const char* source) {
+   if (max_context_lines_ <= 0 || text.empty()) {
+     return;
+@@ -434,7 +512,7 @@ void VinputEngine::accumulateContextBuffer(const std::string& text, fcitx::Input
+ }
+ 
+ void VinputEngine::onCommitString(const std::string& text, fcitx::InputContext* ic) {
+-  if (max_context_lines_ <= 0 || text.empty()) {
++  if (text.empty()) {
+     pending_suppressed_commit_text_.reset();
+     return;
+   }
+@@ -445,6 +523,10 @@ void VinputEngine::onCommitString(const std::string& text, fcitx::InputContext*
+       return;
+     }
+   }
++  maybeLearnVoiceCorrection(text, ic);
++  if (max_context_lines_ <= 0) {
++    return;
++  }
+   accumulateContextBuffer(text, ic);
+ }
+ 
+diff --git a/src/addon/core/vinput.h b/src/addon/core/vinput.h
+index 00d1b95..b6b31c2 100644
+--- a/src/addon/core/vinput.h
++++ b/src/addon/core/vinput.h
+@@ -23,6 +23,8 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <string_view>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "common/asr/recognition_result.h"
+@@ -59,6 +61,12 @@ public:
+   [[nodiscard]] bool isRecordingActive() const;
+   [[nodiscard]] bool isHoldRecording() const;
+   [[nodiscard]] bool isPendingStart() const;
++  void handleDaemonStatus(const std::string& status, fcitx::InputContext* fallback_ic = nullptr);
++  void handleRecognitionPartial(const std::string& transcript_text);
++  void handleRecognitionResult(const std::string& payload_text);
++  void syncFrontendWithDaemonStatus();
++  [[nodiscard]] static std::string ComputeUncommittedDelta(std::string_view full_text,
++                                                           std::string_view committed_text);
+   [[nodiscard]] std::weak_ptr<bool> lifetimeToken() const { return lifetime_token_; }
+   [[nodiscard]] static int matchKeyListIndex(const fcitx::Key& event_key,
+                                              const fcitx::KeyList& list, bool is_release);
+@@ -110,6 +118,10 @@ private:
+   void scheduleStopRecording();
+   void finishStopRecording();
+   void setupDBusWatcher();
++  void emitOverlayNotice(const std::string& notice);
++  [[nodiscard]] bool useCleanOverlayPresentation(fcitx::InputContext* ic) const;
++  void noteVoiceEditBackspace(fcitx::InputContext* ic);
++  void maybeLearnVoiceCorrection(const std::string& replacement, fcitx::InputContext* ic);
+   bool callStartRecording();
+   bool callStartCommandRecording(const std::string& selected_text);
+   bool callStopRecording(const std::string& scene_id);
+@@ -123,8 +135,8 @@ private:
+                    const std::string* arg = nullptr);
+   void onRecognitionResult(fcitx::dbus::Message& msg);
+   void onRecognitionPartial(fcitx::dbus::Message& msg);
+-  void handleRecognitionPartial(const std::string& transcript_text);
+   void advanceStableCommit(fcitx::InputContext* ic, const std::string& transcript);
++  void absorbSpokenPreeditOnDisruption(fcitx::InputContext* ic, bool is_focus_out);
+   void onStatusChanged(fcitx::dbus::Message& msg);
+   void sendNotification(const std::string& message, const char* icon, int timeout_ms);
+   void notifyError(const std::string& message);
+@@ -144,13 +156,14 @@ private:
+   void enterBusyState(fcitx::InputContext* ic, bool command_mode, const std::string& preedit_text,
+                       bool postprocessing = false, std::optional<bool> raw_prev = std::nullopt);
+   void finishFrontendSession(fcitx::InputContext* fallback_ic = nullptr);
+-  void syncFrontendWithDaemonStatus();
+   void rememberInputContext(fcitx::InputContext* ic);
+   fcitx::InputContext*
+   resolveFrontendInputContext(fcitx::InputContext* fallback_ic = nullptr) const;
++  fcitx::InputContext* resolveCommitInputContext() const;
+   void dismissMenusForVoiceActivity();
+   void updateVoicePresentation(fcitx::InputContext* ic, const std::string& preedit_text,
+-                               const std::string& aux_down_text = {});
++                               const std::string& aux_down_text = {},
++                               bool is_spoken_text = false);
+   void clearVoicePresentation(fcitx::InputContext* ic);
+   void appendContextEntry(const std::string& text, const char* source);
+   void flushContextBuffer();
+@@ -165,9 +178,12 @@ private:
+   std::unique_ptr<fcitx::dbus::Slot> result_slot_;
+   std::unique_ptr<fcitx::dbus::Slot> partial_slot_;
+   std::unique_ptr<fcitx::dbus::Slot> status_slot_;
++  std::unique_ptr<fcitx::dbus::Slot> overlay_owner_slot_;
++  std::unique_ptr<fcitx::dbus::Slot> overlay_has_owner_call_slot_;
+   std::unique_ptr<fcitx::dbus::Slot> pending_start_call_slot_;
+   std::unique_ptr<fcitx::dbus::Slot> pending_stop_call_slot_;
+   std::unique_ptr<fcitx::dbus::Slot> pending_status_call_slot_;
++  bool voice_overlay_active_ = false;
+   vinput::addon::StatusPollGate status_poll_gate_;
+   struct Session {
+     Session() = default;
+@@ -181,13 +197,16 @@ private:
+     bool trigger_released = false;
+     bool raw_prev = true;
+     std::string transcript_text;
+-    // Text already handed over to the client as normal document text. Progressive
+-    // commit keeps the inline composition region short without hiding anything:
+-    // finished speech becomes real text, only the still-changing tail stays in the
+-    // composition region.
++    // Text already handed over to the client as normal document text.
+     std::string committed_text;
++    // Only spoken dictation text currently displayed inside ClientPreedit (never status text).
++    std::string active_spoken_preedit;
+     bool stop_on_release = false;
++    bool focused_out = false;
++    bool preedit_disrupted = false;
++    bool committed = false;
+   };
++  bool suppress_orphan_results_until_idle_ = false;
+   std::optional<Session> session_;
+   fcitx::InputContext* status_ic_ = nullptr;
+   fcitx::InputContext* last_active_ic_ = nullptr;
+@@ -210,6 +229,7 @@ private:
+ 
+   [[nodiscard]] bool handlePostprocessingKeyEvent(fcitx::KeyEvent& keyEvent);
+   [[nodiscard]] bool handleMenuNavigationKeyEvent(fcitx::KeyEvent& keyEvent);
++  [[nodiscard]] bool handleSmartUndoKeyEvent(fcitx::KeyEvent& keyEvent);
+   [[nodiscard]] HotkeyMatch classifyHotkey(const fcitx::Key& event_key, bool is_release) const;
+   void handleNonHotkeyKeyEvent(fcitx::KeyEvent& keyEvent);
+   bool handleActiveSessionHotkeyDown(const fcitx::Key& matched_key);
+@@ -270,6 +290,26 @@ private:
+   fcitx::Key pending_start_trigger_;
+   fcitx::TrackableObjectReference<fcitx::InputContext> pending_start_ic_;
+   std::unique_ptr<fcitx::EventSourceTime> status_sync_event_;
++  struct SmartUndoState {
++    fcitx::InputContext* ic = nullptr;
++    std::string organized_text;
++    std::string raw_asr_text;
++    std::chrono::steady_clock::time_point committed_at;
++  };
++  std::optional<SmartUndoState> smart_undo_;
++  std::unique_ptr<fcitx::EventSourceTime> smart_undo_recommit_timer_;
++  fcitx::TrackableObjectReference<fcitx::InputContext> smart_undo_recommit_ic_;
++
++  struct LastVoiceCommit {
++    fcitx::InputContext* ic = nullptr;
++    std::string text;
++    std::string before_ctx;
++    std::chrono::steady_clock::time_point committed_at;
++    int backspaces = 0;
++  };
++  std::optional<LastVoiceCommit> last_voice_commit_;
++  std::unordered_map<std::string, int> voice_correction_counts_;
++
+   VinputConfig config_;
+   std::unique_ptr<vinput::addon::AsyncContextWriter> context_writer_;
+   int max_streaming_display_width_{60};
+diff --git a/src/addon/dbus/vinput_dbus.cpp b/src/addon/dbus/vinput_dbus.cpp
+index 03d58cc..c49289c 100644
+--- a/src/addon/dbus/vinput_dbus.cpp
++++ b/src/addon/dbus/vinput_dbus.cpp
+@@ -13,11 +13,17 @@
+ #include <fcitx/inputpanel.h>
+ #include <fcitx/text.h>
+ #include <fcitx/userinterface.h>
++#include <filesystem>
+ #include <fmt/printf.h>
++#include <glaze/json/json_t.hpp>
++#include <glaze/json/read.hpp>
++#include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <unicodelib.h>
+ #include <unicodelib_encodings.h>
+ #include <utility>
+@@ -26,9 +32,11 @@
+ #include "common/asr/recognition_result.h"
+ #include "common/config/vinput_config.h"
+ #include "common/dbus/dbus_interface.h"
++#include "common/json/json_access.h"
+ #include "common/runtime/runtime_defaults.h"
+ #include "common/scene/postprocess_scene.h"
+ #include "common/utils/debug_log.h"
++#include "common/utils/file_utils.h"
+ 
+ #include "core/vinput.h"
+ #include "notifications_public.h"
+@@ -39,6 +47,8 @@ namespace {
+ 
+ constexpr auto kStatusClock = 1; // POSIX CLOCK_MONOTONIC
+ constexpr uint64_t kStatusSyncIntervalUsec = 200ULL * 1000;
++constexpr const char* kVoiceOverlayBusName = "com.doubao.VoiceOverlay";
++constexpr size_t kMaxVoiceCorrectionRules = 256;
+ constexpr auto kPolledIdleRecoveryDelay =
+     std::chrono::milliseconds(vinput::runtime::kDbusCallTimeoutMs);
+ std::string StartingPreeditText() {
+@@ -304,13 +314,222 @@ size_t StablePrefixBytes(std::string_view text, size_t committed_bytes) {
+ 
+ // Only the not-yet-committed tail goes into the composition region. Nothing is folded
+ // or dropped: the rest is already real text in the document.
+-std::string PendingPreeditText(const std::string& transcript_text, size_t committed_bytes,
+-                               const std::string& fallback_text) {
+-  if (transcript_text.empty()) {
+-    return fallback_text;
++struct DecodedUtf8 {
++  std::u32string cps;
++  std::vector<size_t> starts;
++};
++
++DecodedUtf8 DecodeUtf8WithOffsets(std::string_view text) {
++  DecodedUtf8 out;
++  out.cps.reserve(text.size());
++  out.starts.reserve(text.size() + 1);
++  size_t i = 0;
++  while (i < text.size()) {
++    out.starts.push_back(i);
++    char32_t cp = 0;
++    const size_t consumed = unicode::utf8::decode_codepoint(text.data() + i, text.size() - i, cp);
++    if (consumed == 0) {
++      out.cps.push_back(0xFFFD);
++      ++i;
++    } else {
++      out.cps.push_back(cp);
++      i += consumed;
++    }
+   }
+-  const size_t start = std::min(committed_bytes, transcript_text.size());
+-  return transcript_text.substr(start);
++  out.starts.push_back(text.size());
++  return out;
++}
++
++bool IsAsciiDigit(char32_t cp) noexcept {
++  return cp >= U'0' && cp <= U'9';
++}
++
++bool IsAsciiAlphaNum(char32_t cp) noexcept {
++  return IsAsciiDigit(cp) || (cp >= U'A' && cp <= U'Z') || (cp >= U'a' && cp <= U'z');
++}
++
++bool IsWhitespaceCp(char32_t cp) noexcept {
++  return cp == U' ' || cp == U'\t' || cp == U'\n' || cp == U'\r' || cp == U'\v' || cp == U'\f' ||
++         cp == 0x00A0 || cp == 0x3000 || (cp >= 0x2000 && cp <= 0x200A);
++}
++
++bool IsPunctuationCp(char32_t cp) noexcept {
++  if (IsWhitespaceCp(cp)) {
++    return false;
++  }
++  if (cp < 0x80) {
++    return !IsAsciiAlphaNum(cp);
++  }
++  if (cp == 0x00A1 || cp == 0x00B7 || cp == 0x00BF) {
++    return true;
++  }
++  if (cp >= 0x2010 && cp <= 0x206F) {
++    return true;
++  }
++  if (cp >= 0x3001 && cp <= 0x303F) {
++    return true;
++  }
++  if ((cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
++      (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)) {
++    return true;
++  }
++  if (cp >= 0xFE10 && cp <= 0xFE6F) {
++    return true;
++  }
++  return false;
++}
++
++bool IsIgnorablePunctuationOrSpace(char32_t cp) noexcept {
++  return IsWhitespaceCp(cp) || IsPunctuationCp(cp);
++}
++
++struct NormalizedText {
++  std::u32string chars;
++  std::vector<size_t> orig_start;
++  std::vector<size_t> orig_end;
++};
++
++NormalizedText NormalizeWithOffsets(std::string_view text) {
++  const auto decoded = DecodeUtf8WithOffsets(text);
++  NormalizedText out;
++  out.chars.reserve(decoded.cps.size());
++  out.orig_start.reserve(decoded.cps.size());
++  out.orig_end.reserve(decoded.cps.size());
++  for (size_t idx = 0; idx < decoded.cps.size(); ++idx) {
++    char32_t cp = decoded.cps[idx];
++    if (IsIgnorablePunctuationOrSpace(cp)) {
++      continue;
++    }
++    if (cp >= U'A' && cp <= U'Z') {
++      cp = cp - U'A' + U'a';
++    }
++    out.chars.push_back(cp);
++    out.orig_start.push_back(decoded.starts[idx]);
++    out.orig_end.push_back(decoded.starts[idx + 1]);
++  }
++  return out;
++}
++
++bool HasSubstantiveText(std::string_view text) {
++  return !NormalizeWithOffsets(text).chars.empty();
++}
++
++bool EndsWithPunctuation(std::string_view text) {
++  const auto decoded = DecodeUtf8WithOffsets(text);
++  for (size_t idx = decoded.cps.size(); idx > 0; --idx) {
++    const char32_t cp = decoded.cps[idx - 1];
++    if (IsWhitespaceCp(cp)) {
++      continue;
++    }
++    return IsPunctuationCp(cp);
++  }
++  return false;
++}
++
++size_t SkipOnePunctIfCommittedEndedWithPunct(std::string_view full_text, size_t byte_pos,
++                                             std::string_view committed_text) {
++  if (byte_pos >= full_text.size() || !EndsWithPunctuation(committed_text)) {
++    return byte_pos;
++  }
++  char32_t cp = 0;
++  const size_t consumed =
++      unicode::utf8::decode_codepoint(full_text.data() + byte_pos, full_text.size() - byte_pos, cp);
++  if (consumed > 0 && IsPunctuationCp(cp)) {
++    return byte_pos + consumed;
++  }
++  return byte_pos;
++}
++
++struct DeltaAlignment {
++  std::string delta;
++  int tier = 1;
++};
++
++DeltaAlignment AlignUncommittedDelta(std::string_view full_text, std::string_view committed_text) {
++  if (committed_text.empty()) {
++    return {.delta = std::string(full_text), .tier = 1};
++  }
++  if (full_text.empty()) {
++    return {.delta = {}, .tier = 1};
++  }
++
++  // Tier 1: Exact Prefix
++  if (full_text.size() >= committed_text.size() &&
++      full_text.compare(0, committed_text.size(), committed_text) == 0) {
++    return {.delta = std::string(full_text.substr(committed_text.size())), .tier = 1};
++  }
++
++  const auto norm_full = NormalizeWithOffsets(full_text);
++  const auto norm_committed = NormalizeWithOffsets(committed_text);
++  if (norm_committed.chars.empty()) {
++    return {.delta = norm_full.chars.empty() ? std::string{} : std::string(full_text), .tier = 2};
++  }
++  if (norm_full.chars.empty()) {
++    return {.delta = {}, .tier = 4};
++  }
++
++  // Tier 2: Normalized Prefix (punctuation/space/case-insensitive)
++  if (norm_full.chars.size() >= norm_committed.chars.size() &&
++      norm_full.chars.compare(0, norm_committed.chars.size(), norm_committed.chars) == 0) {
++    size_t byte_pos = norm_full.orig_end[norm_committed.chars.size() - 1];
++    byte_pos = SkipOnePunctIfCommittedEndedWithPunct(full_text, byte_pos, committed_text);
++    return {.delta = std::string(full_text.substr(byte_pos)), .tier = 2};
++  }
++
++  // Tier 3: Rightmost Tail Anchor near expected position (with global rightmost fallback)
++  const size_t n = norm_committed.chars.size();
++  const size_t m = norm_full.chars.size();
++  const size_t win_start = (n > 24) ? (n - 24) : 0;
++  const size_t win_end = std::min(m, n + 24);
++  constexpr size_t kAnchorCandidates[] = {12, 8, 6, 4};
++  size_t last_tried_len = 0;
++
++  for (const size_t raw_len : kAnchorCandidates) {
++    const size_t anchor_len = std::min(raw_len, n);
++    if (anchor_len < 2 || anchor_len == last_tried_len) {
++      continue;
++    }
++    last_tried_len = anchor_len;
++    const std::u32string_view anchor(norm_committed.chars.data() + (n - anchor_len), anchor_len);
++
++    size_t best_end = 0;
++    size_t best_dist = static_cast<size_t>(-1);
++    if (win_end > win_start && (win_end - win_start) >= anchor_len) {
++      size_t cursor = win_start;
++      while (cursor + anchor_len <= win_end) {
++        const size_t found = norm_full.chars.find(anchor, cursor);
++        if (found == std::u32string::npos || found + anchor_len > win_end) {
++          break;
++        }
++        const size_t match_end = found + anchor_len;
++        const size_t dist = (match_end >= n) ? (match_end - n) : (n - match_end);
++        if (dist < best_dist || (dist == best_dist && match_end > best_end)) {
++          best_dist = dist;
++          best_end = match_end;
++        }
++        cursor = found + 1;
++      }
++    }
++    if (best_end == 0) {
++      const size_t found = norm_full.chars.rfind(anchor);
++      if (found != std::u32string::npos) {
++        best_end = found + anchor_len;
++      }
++    }
++    if (best_end > 0) {
++      size_t byte_pos = norm_full.orig_end[best_end - 1];
++      byte_pos = SkipOnePunctIfCommittedEndedWithPunct(full_text, byte_pos, committed_text);
++      return {.delta = std::string(full_text.substr(byte_pos)), .tier = 3};
++    }
++  }
++
++  // Tier 4: Monotonic High-Water Mark (never re-paste from char 0)
++  if (m <= n + 2) {
++    return {.delta = {}, .tier = 4};
++  }
++  size_t byte_pos = norm_full.orig_end[n - 1];
++  byte_pos = SkipOnePunctIfCommittedEndedWithPunct(full_text, byte_pos, committed_text);
++  return {.delta = std::string(full_text.substr(byte_pos)), .tier = 4};
+ }
+ 
+ std::string RenderMethodCallFailure(std::string_view error_name, std::string_view error_message,
+@@ -334,8 +553,86 @@ std::string RenderMethodCallFailure(std::string_view error_name, std::string_vie
+   return fallback;
+ }
+ 
++std::filesystem::path VoiceCorrectionsPath() {
++  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && xdg[0] != '\0') {
++    return std::filesystem::path(xdg) / "doubao-ime" / "voice_corrections.json";
++  }
++  if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
++    return std::filesystem::path(home) / ".config" / "doubao-ime" / "voice_corrections.json";
++  }
++  return {};
++}
++
++bool IsSafeCorrectionPhrase(std::string_view text) {
++  const auto decoded = DecodeUtf8WithOffsets(text);
++  if (decoded.cps.size() < 2 || decoded.cps.size() > 4) {
++    return false;
++  }
++  bool all_digits = true;
++  for (const char32_t cp : decoded.cps) {
++    if (cp < 0x20 || cp == 0x7F || IsIgnorablePunctuationOrSpace(cp)) {
++      return false;
++    }
++    if (!IsAsciiDigit(cp)) {
++      all_digits = false;
++    }
++  }
++  return !all_digits;
++}
++
++void SaveVoiceCorrectionRule(const std::string& old_phrase, const std::string& new_phrase) {
++  const auto path = VoiceCorrectionsPath();
++  if (path.empty()) {
++    return;
++  }
++  std::thread([path, old_phrase, new_phrase]() {
++    static std::mutex write_mutex;
++    const std::scoped_lock lock(write_mutex);
++    std::map<std::string, std::string> rules;
++    if (const auto content = vinput::file::ReadTextFile(path, 256 * 1024); content) {
++      glz::json_t root;
++      if (!bool(glz::read_json(root, *content)) && root.is_object()) {
++        rules = vinput::json::StringMap(root, "rules");
++      }
++    }
++    if (rules.size() >= kMaxVoiceCorrectionRules && rules.find(old_phrase) == rules.end()) {
++      rules.erase(rules.begin());
++    }
++    rules[old_phrase] = new_phrase;
++    const glz::json_t out = {{"rules", vinput::json::FromStringMap(rules)}};
++    const std::string text = vinput::json::ToPrettyText(out);
++    if (text.empty()) {
++      return;
++    }
++    std::string err;
++    if (vinput::file::EnsureParentDirectory(path, &err)) {
++      (void)vinput::file::AtomicWriteTextFile(path, text);
++    }
++  }).detach();
++}
++
++std::string CaptureSurroundingTailBeforeCursor(fcitx::InputContext* ic) {
++  if (ic == nullptr) {
++    return {};
++  }
++  const auto& surrounding = ic->surroundingText();
++  if (!surrounding.isValid() || surrounding.cursor() != surrounding.anchor()) {
++    return {};
++  }
++  const auto& text = surrounding.text();
++  const auto decoded = DecodeUtf8WithOffsets(text);
++  const size_t cursor = std::min<size_t>(surrounding.cursor(), decoded.cps.size());
++  const size_t start = (cursor > 8) ? (cursor - 8) : 0;
++  return text.substr(decoded.starts[start], decoded.starts[cursor] - decoded.starts[start]);
++}
++
+ } // namespace
+ 
++std::string VinputEngine::ComputeUncommittedDelta(std::string_view full_text,
++                                                  std::string_view committed_text) {
++  return AlignUncommittedDelta(full_text, committed_text).delta;
++}
++
+ void VinputEngine::setupDBusWatcher() {
+   if (bus_ == nullptr) {
+     return;
+@@ -374,6 +671,127 @@ void VinputEngine::setupDBusWatcher() {
+     onStatusChanged(msg);
+     return true;
+   });
++
++  const fcitx::dbus::MatchRule overlay_owner_rule(
++      "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged",
++      {kVoiceOverlayBusName});
++
++  overlay_owner_slot_ =
++      bus_->addMatch(overlay_owner_rule, [this, token](fcitx::dbus::Message& msg) {
++        if (token.expired()) {
++          return true;
++        }
++        std::string name;
++        std::string old_owner;
++        std::string new_owner;
++        msg >> name >> old_owner >> new_owner;
++        if (name == kVoiceOverlayBusName) {
++          voice_overlay_active_ = !new_owner.empty();
++        }
++        return true;
++      });
++
++  auto has_owner_msg = bus_->createMethodCall("org.freedesktop.DBus", "/org/freedesktop/DBus",
++                                              "org.freedesktop.DBus", "NameHasOwner");
++  has_owner_msg << std::string(kVoiceOverlayBusName);
++  overlay_has_owner_call_slot_ = has_owner_msg.callAsync(
++      vinput::runtime::kDbusCallTimeoutUsec, [this, token](fcitx::dbus::Message& reply) {
++        if (token.expired()) {
++          return true;
++        }
++        auto slot = std::move(overlay_has_owner_call_slot_);
++        if (!reply || reply.isError()) {
++          return true;
++        }
++        bool has_owner = false;
++        reply >> has_owner;
++        voice_overlay_active_ = has_owner;
++        return true;
++      });
++}
++
++void VinputEngine::emitOverlayNotice(const std::string& notice) {
++  if (!voice_overlay_active_ || bus_ == nullptr || !daemonSyncAllowed() || notice.empty()) {
++    return;
++  }
++  auto msg = bus_->createMethodCall(kBusName, kObjectPath, kInterface, kMethodEmitOverlayNotice);
++  msg << notice;
++  msg.send();
++}
++
++bool VinputEngine::useCleanOverlayPresentation(fcitx::InputContext* ic) const {
++  return voice_overlay_active_ && ic != nullptr &&
++         ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit);
++}
++
++void VinputEngine::noteVoiceEditBackspace(fcitx::InputContext* ic) {
++  if (!last_voice_commit_ || ic == nullptr || last_voice_commit_->ic != ic) {
++    return;
++  }
++  if (std::chrono::steady_clock::now() - last_voice_commit_->committed_at >
++      std::chrono::seconds(10)) {
++    last_voice_commit_.reset();
++    return;
++  }
++  ++last_voice_commit_->backspaces;
++  if (last_voice_commit_->backspaces > 8) {
++    last_voice_commit_.reset();
++  }
++}
++
++void VinputEngine::maybeLearnVoiceCorrection(const std::string& replacement,
++                                             fcitx::InputContext* ic) {
++  if (!last_voice_commit_ || ic == nullptr || last_voice_commit_->ic != ic) {
++    return;
++  }
++  const auto commit = *last_voice_commit_;
++  last_voice_commit_.reset();
++  if (std::chrono::steady_clock::now() - commit.committed_at > std::chrono::seconds(10)) {
++    return;
++  }
++  if (commit.backspaces < 2 || commit.backspaces > 4 || !IsSafeCorrectionPhrase(replacement)) {
++    return;
++  }
++
++  std::string old_phrase;
++  const auto orig_decoded = DecodeUtf8WithOffsets(commit.text);
++  const auto& surrounding = ic->surroundingText();
++  if (surrounding.isValid() && surrounding.cursor() == surrounding.anchor() &&
++      !commit.before_ctx.empty()) {
++    const auto& surr = surrounding.text();
++    const auto surr_decoded = DecodeUtf8WithOffsets(surr);
++    const size_t cursor = std::min<size_t>(surrounding.cursor(), surr_decoded.cps.size());
++    std::string_view before_cursor(surr.data(), surr_decoded.starts[cursor]);
++    if (before_cursor.size() >= replacement.size() &&
++        before_cursor.substr(before_cursor.size() - replacement.size()) == replacement) {
++      before_cursor.remove_suffix(replacement.size());
++    }
++    const size_t ctx_pos = before_cursor.rfind(commit.before_ctx);
++    if (ctx_pos != std::string_view::npos) {
++      const std::string_view kept = before_cursor.substr(ctx_pos + commit.before_ctx.size());
++      const size_t kept_cps = DecodeUtf8WithOffsets(kept).cps.size();
++      if (kept_cps + static_cast<size_t>(commit.backspaces) <= orig_decoded.cps.size()) {
++        const size_t start_b = orig_decoded.starts[kept_cps];
++        const size_t end_b = orig_decoded.starts[kept_cps + static_cast<size_t>(commit.backspaces)];
++        old_phrase = commit.text.substr(start_b, end_b - start_b);
++      }
++    }
++  }
++  if (old_phrase.empty() && orig_decoded.cps.size() >= static_cast<size_t>(commit.backspaces)) {
++    const size_t start_cp = orig_decoded.cps.size() - static_cast<size_t>(commit.backspaces);
++    old_phrase = commit.text.substr(orig_decoded.starts[start_cp]);
++  }
++  if (old_phrase.empty() || old_phrase == replacement || !IsSafeCorrectionPhrase(old_phrase)) {
++    return;
++  }
++  if (voice_correction_counts_.size() > 128) {
++    voice_correction_counts_.clear();
++  }
++  const std::string pair_key = old_phrase + '\x1f' + replacement;
++  if (++voice_correction_counts_[pair_key] < 2) {
++    return;
++  }
++  SaveVoiceCorrectionRule(old_phrase, replacement);
+ }
+ 
+ bool VinputEngine::callStartRecording() {
+@@ -562,7 +980,12 @@ void VinputEngine::enterPendingStartState(fcitx::InputContext* ic, const fcitx::
+   session_->command_mode = command_mode;
+   session_->raw_prev = raw_prev;
+   status_ic_ = ic;
+-  updateVoicePresentation(ic, StartingPreeditText());
++  smart_undo_.reset();
++  last_voice_commit_.reset();
++  emitOverlayNotice("recording_start");
++  if (!useCleanOverlayPresentation(ic)) {
++    updateVoicePresentation(ic, StartingPreeditText(), {}, /*is_spoken_text=*/false);
++  }
+   ensureStatusSync();
+ }
+ 
+@@ -590,10 +1013,18 @@ void VinputEngine::enterRecordingState(fcitx::InputContext* ic, const fcitx::Key
+   session_->command_mode = command_mode;
+   session_->raw_prev = raw_prev;
+   status_ic_ = ic;
+-  updateVoicePresentation(
+-      ic, PendingPreeditText(session_ ? session_->transcript_text : std::string{},
+-                             session_ ? session_->committed_text.size() : 0,
+-                             command_mode ? CommandingPreeditText() : RecordingPreeditText()));
++  smart_undo_.reset();
++  last_voice_commit_.reset();
++  if (!session_->focused_out) {
++    const std::string pending =
++        ComputeUncommittedDelta(session_->transcript_text, session_->committed_text);
++    if (!pending.empty()) {
++      updateVoicePresentation(ic, pending, {}, /*is_spoken_text=*/true);
++    } else if (!session_->preedit_disrupted && !useCleanOverlayPresentation(ic)) {
++      updateVoicePresentation(ic, command_mode ? CommandingPreeditText() : RecordingPreeditText(),
++                              {}, /*is_spoken_text=*/false);
++    }
++  }
+   ensureStatusSync();
+   if (stop_after_start) {
+     scheduleStopRecording();
+@@ -624,34 +1055,37 @@ void VinputEngine::enterBusyState(fcitx::InputContext* ic, bool command_mode,
+   session_->command_mode = command_mode;
+   session_->raw_prev = effective_raw_prev;
+   status_ic_ = ic;
+-  const bool has_transcript = !command_mode && !session_->transcript_text.empty();
+-  if (has_transcript) {
+-    // Dictation must never replace text that is already on screen with a bare
+-    // status line. Both "... Recognizing ..." and "... Postprocessing ..." are
+-    // appended behind the transcript instead of wiping it - replacing it is what
+-    // made the text look deleted the moment the voice key was released.
+-    // Only the still-unsettled tail sits in the composition region; the earlier part
+-    // of the dictation is already real text in the document and stays visible.
+-    updateVoicePresentation(
+-        ic,
+-        PendingPreeditText(session_->transcript_text, session_->committed_text.size(), {}) +
+-            "  " + preedit_text,
+-        session_->raw_prev ? LimitPreviewText(session_->transcript_text,
+-                                              max_streaming_display_width_)
+-                           : std::string{});
+-  } else if (!session_->raw_prev) {
+-    updateVoicePresentation(ic, preedit_text);
+-  } else if (postprocessing && !session_->transcript_text.empty()) {
+-    const auto transcript =
+-        LimitPreviewText(command_mode ? CommandTranscriptPreeditText(session_->transcript_text)
+-                                      : session_->transcript_text,
+-                         max_streaming_display_width_);
+-    updateVoicePresentation(ic, command_mode ? ApplyingCommandPreeditText() : preedit_text,
+-                            transcript);
+-  } else {
+-    updateVoicePresentation(ic,
+-                            PendingPreeditText(session_->transcript_text,
+-                                               session_->committed_text.size(), preedit_text));
++  if (!session_->focused_out) {
++    const std::string pending =
++        ComputeUncommittedDelta(session_->transcript_text, session_->committed_text);
++    const bool has_pending_transcript = !command_mode && !pending.empty();
++    if (useCleanOverlayPresentation(ic)) {
++      if (!session_->active_spoken_preedit.empty()) {
++        updateVoicePresentation(ic, session_->active_spoken_preedit, {}, /*is_spoken_text=*/true);
++      }
++    } else if (has_pending_transcript) {
++      // Dictation must never replace text that is already on screen with a bare
++      // status line. Both "... Recognizing ..." and "... Postprocessing ..." are
++      // appended behind the transcript instead of wiping it.
++      updateVoicePresentation(
++          ic, pending + "  " + preedit_text,
++          session_->raw_prev ? LimitPreviewText(session_->transcript_text,
++                                                max_streaming_display_width_)
++                             : std::string{},
++          /*is_spoken_text=*/false);
++    } else if (!session_->raw_prev) {
++      updateVoicePresentation(ic, preedit_text, {}, /*is_spoken_text=*/false);
++    } else if (postprocessing && !session_->transcript_text.empty()) {
++      const auto transcript =
++          LimitPreviewText(command_mode ? CommandTranscriptPreeditText(session_->transcript_text)
++                                        : session_->transcript_text,
++                           max_streaming_display_width_);
++      updateVoicePresentation(ic, command_mode ? ApplyingCommandPreeditText() : preedit_text,
++                              transcript, /*is_spoken_text=*/false);
++    } else {
++      updateVoicePresentation(ic, pending.empty() ? preedit_text : pending, {},
++                              /*is_spoken_text=*/!pending.empty());
++    }
+   }
+   ensureStatusSync();
+ }
+@@ -806,7 +1240,23 @@ void VinputEngine::syncFrontendWithDaemonStatus() {
+                         }
+                       }
+                       polled_idle_since_.reset();
+-                      applyDaemonStatusLocally(status);
++                      // 200ms status_sync_event_ ONLY cleans up on unexpected Idle/Error
++                      // or advances phase metadata; NEVER injects or mutates ClientPreedit.
++                      if (status == kStatusIdle ||
++                          (status != kStatusRecording && status != kStatusInferring &&
++                           status != kStatusPostprocessing)) {
++                        finishFrontendSession(resolveFrontendInputContext());
++                      } else if (session_) {
++                        if (status == kStatusRecording) {
++                          session_->phase = Session::Phase::Recording;
++                        } else if (status == kStatusInferring) {
++                          session_->phase = Session::Phase::Inferring;
++                        } else if (status == kStatusPostprocessing) {
++                          session_->phase = Session::Phase::Postprocessing;
++                        }
++                      } else {
++                        applyDaemonStatusLocally(status);
++                      }
+                       return true;
+                     });
+   if (!pending_status_call_slot_) {
+@@ -858,6 +1308,13 @@ void VinputEngine::applyDaemonStatusLocally(const std::string& status,
+ void VinputEngine::onRecognitionResult(fcitx::dbus::Message& msg) {
+   std::string payload_text;
+   msg >> payload_text;
++  handleRecognitionResult(payload_text);
++}
++
++void VinputEngine::handleRecognitionResult(const std::string& payload_text) {
++  if (suppress_orphan_results_until_idle_ || (session_ && session_->committed)) {
++    return;
++  }
+ 
+   const bool has_session = session_.has_value();
+   const bool is_command = has_session && session_->command_mode;
+@@ -865,24 +1322,36 @@ void VinputEngine::onRecognitionResult(fcitx::dbus::Message& msg) {
+   // Captured before the session is torn down: text already handed over to the client
+   // must not be committed a second time.
+   const std::string streamed_prefix = has_session ? session_->committed_text : std::string{};
+-  const std::string streamed_tail =
+-      has_session ? session_->transcript_text.substr(
+-                        std::min(streamed_prefix.size(), session_->transcript_text.size()))
+-                  : std::string{};
+-  auto* ic = resolveFrontendInputContext();
++  const std::string last_partial = has_session ? session_->transcript_text : std::string{};
++  const bool preedit_disrupted = has_session && session_->preedit_disrupted;
++  auto* presentation_ic = resolveFrontendInputContext();
++  auto* commit_ic = resolveCommitInputContext();
+ 
+-  if (ic == nullptr) {
+-    return;
++  // Atomic single-use guard: ensure at most one commit per utterance.
++  if (session_) {
++    session_->committed = true;
++  }
++  if (has_session) {
++    suppress_orphan_results_until_idle_ = true;
+   }
+ 
+-  rememberInputContext(ic);
+-
+   const auto payload = vinput::result::Parse(payload_text);
+-  finishFrontendSession(ic);
++  // CRITICAL: clear ClientPreedit (finishFrontendSession) strictly BEFORE commitString
++  // so Chromium/Electron Wayland text-input-v3 never commits preedit twice.
++  finishFrontendSession(presentation_ic);
++  if (commit_ic != nullptr && commit_ic != presentation_ic) {
++    clearVoicePresentation(commit_ic);
++  }
+ 
+   if (payload.commitText.empty()) {
+     return;
+   }
++  if (commit_ic == nullptr) {
++    notifyInfo(_("No focused input box for voice result."));
++    return;
++  }
++
++  rememberInputContext(commit_ic);
+ 
+   const vinput::result::Candidate* asr_candidate = nullptr;
+   for (const auto& candidate : payload.candidates) {
+@@ -925,42 +1394,87 @@ void VinputEngine::onRecognitionResult(fcitx::dbus::Message& msg) {
+   if (should_show_result_menu) {
+     // Save command mode for result menu interaction
+     result_is_command_ = is_command;
+-    showResultMenu(ic, payload);
++    showResultMenu(commit_ic, payload);
+     return;
+   }
+ 
+   if (commit_from_llm) {
+     appendContextEntry(payload.commitText, "llm");
+   }
+-  suppressNextCommitContext(payload.commitText);
++
++  // Part of the utterance may already be in the document as committed text. Only the
++  // remainder may be inserted, otherwise the speaker's own words would appear twice.
++  std::string final_text = payload.commitText;
++  if (!is_command && !streamed_prefix.empty()) {
++    const auto final_align = AlignUncommittedDelta(payload.commitText, streamed_prefix);
++    if (final_align.tier <= 3) {
++      final_text = final_align.delta;
++    } else {
++      bool picked_cleaner = false;
++      if (asr_candidate != nullptr && !asr_candidate->text.empty() &&
++          asr_candidate->text != payload.commitText) {
++        const auto asr_align = AlignUncommittedDelta(asr_candidate->text, streamed_prefix);
++        if (asr_align.tier <= 3) {
++          final_text = asr_align.delta;
++          picked_cleaner = true;
++        }
++      }
++      if (!picked_cleaner && !last_partial.empty()) {
++        const auto partial_align = AlignUncommittedDelta(last_partial, streamed_prefix);
++        if (partial_align.tier <= 3) {
++          final_text = partial_align.delta;
++          picked_cleaner = true;
++        }
++      }
++      if (!picked_cleaner) {
++        final_text = final_align.delta;
++      }
++    }
++    if (preedit_disrupted && !HasSubstantiveText(final_text)) {
++      final_text.clear();
++    }
++  }
++
++  if (!final_text.empty()) {
++    suppressNextCommitContext(final_text);
++  }
+ 
+   if (is_command) {
+-    auto& surrounding = ic->surroundingText();
++    auto& surrounding = commit_ic->surroundingText();
+     if (surrounding.isValid() && surrounding.cursor() != surrounding.anchor()) {
+       const int cursor = static_cast<int>(surrounding.cursor());
+       const int anchor = static_cast<int>(surrounding.anchor());
+       const int from = std::min(cursor, anchor);
+       const int len = std::abs(cursor - anchor);
+-      ic->deleteSurroundingText(from - cursor, len);
++      commit_ic->deleteSurroundingText(from - cursor, len);
+     }
+   }
+ 
+-  // Part of the utterance may already be in the document as committed text. Only the
+-  // remainder may be inserted, otherwise the speaker's own words would appear twice.
+-  std::string final_text = payload.commitText;
+-  if (!streamed_prefix.empty()) {
+-    if (final_text.size() >= streamed_prefix.size() &&
+-        final_text.compare(0, streamed_prefix.size(), streamed_prefix) == 0) {
+-      final_text = final_text.substr(streamed_prefix.size());
++  if (!final_text.empty() && commit_ic->hasFocus()) {
++    const std::string before_ctx = CaptureSurroundingTailBeforeCursor(commit_ic);
++    commit_ic->commitString(final_text);
++    const auto committed_at = std::chrono::steady_clock::now();
++    if (!is_command) {
++      last_voice_commit_ = LastVoiceCommit{
++          .ic = commit_ic,
++          .text = final_text,
++          .before_ctx = before_ctx,
++          .committed_at = committed_at,
++          .backspaces = 0,
++      };
++    }
++    if (commit_from_llm && asr_candidate != nullptr && !asr_candidate->text.empty() &&
++        asr_candidate->text != final_text && streamed_prefix.empty()) {
++      smart_undo_ = SmartUndoState{
++          .ic = commit_ic,
++          .organized_text = final_text,
++          .raw_asr_text = asr_candidate->text,
++          .committed_at = committed_at,
++      };
++      emitOverlayNotice("smart_undo");
+     } else {
+-      // The polish step rewrote text that is already on screen. It cannot be retracted
+-      // safely, so keep what is shown and append the raw tail instead of duplicating.
+-      VLOG_WARN("progressive commit: polished text diverged from the committed prefix");
+-      final_text = streamed_tail;
++      smart_undo_.reset();
+     }
+-  }
+-  if (!final_text.empty()) {
+-    ic->commitString(final_text);
+   }
+ }
+ 
+@@ -971,26 +1485,23 @@ void VinputEngine::onRecognitionPartial(fcitx::dbus::Message& msg) {
+ }
+ 
+ void VinputEngine::handleRecognitionPartial(const std::string& transcript_text) {
+-  if (transcript_text.empty()) {
++  if (transcript_text.empty() || !session_.has_value()) {
+     return;
+   }
+ 
++  session_->transcript_text = transcript_text;
++
+   auto* ic = resolveFrontendInputContext();
+-  if (ic == nullptr) {
++  if (ic == nullptr || session_->focused_out || !ic->hasFocus()) {
+     return;
+   }
+ 
+   rememberInputContext(ic);
+-  if (!session_.has_value()) {
+-    return;
+-  }
+-
+   auto& session = *session_;
+-  session.transcript_text = transcript_text;
+ 
+-  // Hand finished sentences over as real document text before painting the tail. This
+-  // keeps the composition region short (no host-editor crash) while everything the
+-  // speaker said stays on screen - nothing is folded away.
++  // Hand finished sentences over as real document text only when raw_prev == true.
++  // When raw_prev == false (organize scene), this returns immediately so the whole
++  // paragraph is preserved for one-shot Official Doubao reorganization.
+   advanceStableCommit(ic, transcript_text);
+ 
+   if (session.phase == Session::Phase::Postprocessing) {
+@@ -1004,9 +1515,41 @@ void VinputEngine::handleRecognitionPartial(const std::string& transcript_text)
+     return;
+   }
+ 
+-  updateVoicePresentation(ic, PendingPreeditText(transcript_text, session.committed_text.size(),
+-                                                 session.command_mode ? CommandingPreeditText()
+-                                                                      : RecordingPreeditText()));
++  const std::string pending = ComputeUncommittedDelta(transcript_text, session.committed_text);
++  if (session.preedit_disrupted) {
++    if (!HasSubstantiveText(pending)) {
++      return;
++    }
++    session.preedit_disrupted = false;
++  }
++
++  if (!pending.empty()) {
++    updateVoicePresentation(ic, pending, {}, /*is_spoken_text=*/true);
++  } else if (!useCleanOverlayPresentation(ic)) {
++    updateVoicePresentation(ic, session.command_mode ? CommandingPreeditText() : RecordingPreeditText(),
++                            {}, /*is_spoken_text=*/false);
++  }
++}
++
++void VinputEngine::absorbSpokenPreeditOnDisruption(fcitx::InputContext* ic, bool is_focus_out) {
++  if (ic == nullptr || !session_.has_value()) {
++    return;
++  }
++  if (!session_->active_spoken_preedit.empty()) {
++    if (ic->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit)) {
++      session_->committed_text += session_->active_spoken_preedit;
++    }
++    session_->active_spoken_preedit.clear();
++    session_->preedit_disrupted = true;
++    if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit) && is_focus_out) {
++      ic->inputPanel().setClientPreedit(fcitx::Text());
++      ic->updatePreedit();
++    }
++    return;
++  }
++  if (!session_->committed_text.empty()) {
++    session_->preedit_disrupted = true;
++  }
+ }
+ 
+ // Commit the stable part of the transcript into the client as ordinary text.
+@@ -1058,18 +1601,26 @@ void VinputEngine::advanceStableCommit(fcitx::InputContext* ic, const std::strin
+ }
+ 
+ void VinputEngine::onStatusChanged(fcitx::dbus::Message& msg) {
+-  // StatusChanged is more current than any previously scheduled GetStatus.
+-  status_poll_gate_.Invalidate();
+   std::string status;
+   msg >> status;
++  handleDaemonStatus(status);
++}
++
++void VinputEngine::handleDaemonStatus(const std::string& status,
++                                      fcitx::InputContext* fallback_ic) {
++  // StatusChanged is more current than any previously scheduled GetStatus.
++  status_poll_gate_.Invalidate();
+   last_known_daemon_status_ = status;
+   polled_idle_since_.reset();
++  if (status == kStatusIdle) {
++    suppress_orphan_results_until_idle_ = false;
++  }
+ 
+-  auto* ic = resolveFrontendInputContext();
++  auto* ic = resolveFrontendInputContext(fallback_ic);
+   if (ic != nullptr) {
+     rememberInputContext(ic);
+   }
+-  applyDaemonStatusLocally(status);
++  applyDaemonStatusLocally(status, fallback_ic);
+ }
+ 
+ void VinputEngine::sendNotification(const std::string& message, const char* icon, int timeout_ms) {
+@@ -1102,18 +1653,45 @@ void VinputEngine::dismissMenusForVoiceActivity() {
+ }
+ 
+ void VinputEngine::updateVoicePresentation(fcitx::InputContext* ic, const std::string& preedit_text,
+-                                           const std::string& aux_down_text) {
++                                           const std::string& aux_down_text,
++                                           bool is_spoken_text) {
+   if (ic == nullptr) {
+     return;
+   }
+   dismissMenusForVoiceActivity();
+ 
++  auto& panel = ic->inputPanel();
+   if (preedit_text.empty()) {
+-    ic->inputPanel().setClientPreedit(fcitx::Text());
+-    ic->inputPanel().setPreedit(fcitx::Text());
+-    ic->inputPanel().setAuxDown(fcitx::Text());
+-    ic->updatePreedit();
+-    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
++    if (session_) {
++      session_->active_spoken_preedit.clear();
++    }
++    const bool had_client_preedit = !panel.clientPreedit().empty();
++    const bool had_floating_panel =
++        !panel.auxUp().empty() || !panel.preedit().empty() || !panel.auxDown().empty();
++    if (had_client_preedit) {
++      panel.setClientPreedit(fcitx::Text());
++      ic->updatePreedit();
++    }
++    if (had_floating_panel) {
++      panel.setAuxUp(fcitx::Text());
++      panel.setPreedit(fcitx::Text());
++      panel.setAuxDown(fcitx::Text());
++      ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
++    }
++    return;
++  }
++
++  const bool has_preedit_cap = ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit);
++  if (session_) {
++    if (is_spoken_text && has_preedit_cap) {
++      session_->active_spoken_preedit = preedit_text;
++    } else {
++      session_->active_spoken_preedit.clear();
++    }
++  }
++
++  if (has_preedit_cap && panel.clientPreedit().toString() == preedit_text &&
++      panel.auxUp().empty() && panel.preedit().empty() && panel.auxDown().empty()) {
+     return;
+   }
+ 
+@@ -1123,24 +1701,31 @@ void VinputEngine::updateVoicePresentation(fcitx::InputContext* ic, const std::s
+   fcitx::Text client_preedit(preedit_text, fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline) |
+                                            fcitx::TextFormatFlag::DontCommit);
+   client_preedit.setCursor(preedit_text.size());
+-  ic->inputPanel().setClientPreedit(client_preedit);
++  panel.setClientPreedit(client_preedit);
+ 
+-  if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
++  if (!has_preedit_cap) {
+     // Fallback only for clients that lack inline preedit support
+     fcitx::Text preedit;
+     preedit.append(preedit_text);
+     fcitx::Text aux_down;
+     aux_down.append(aux_down_text);
+-    ic->inputPanel().setPreedit(preedit);
+-    ic->inputPanel().setAuxDown(aux_down);
++    panel.setAuxUp(fcitx::Text());
++    panel.setPreedit(preedit);
++    panel.setAuxDown(aux_down);
++    ic->updatePreedit();
++    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+   } else {
+-    // Clean, no floating candidate box spanning the screen!
+-    ic->inputPanel().setPreedit(fcitx::Text());
+-    ic->inputPanel().setAuxDown(fcitx::Text());
++    // Clean, no floating candidate box anywhere on screen!
++    const bool had_floating_panel =
++        !panel.auxUp().empty() || !panel.preedit().empty() || !panel.auxDown().empty();
++    if (had_floating_panel) {
++      panel.setAuxUp(fcitx::Text());
++      panel.setPreedit(fcitx::Text());
++      panel.setAuxDown(fcitx::Text());
++      ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
++    }
++    ic->updatePreedit();
+   }
+-
+-  ic->updatePreedit();
+-  ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+ }
+ 
+ void VinputEngine::clearVoicePresentation(fcitx::InputContext* ic) {
+diff --git a/src/addon/input/vinput_keyevent.cpp b/src/addon/input/vinput_keyevent.cpp
+index 337f91a..6f8a358 100644
+--- a/src/addon/input/vinput_keyevent.cpp
++++ b/src/addon/input/vinput_keyevent.cpp
+@@ -18,6 +18,7 @@
+ #include <iterator>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ 
+ #include "common/config/core_config.h"
+ #include "common/config/core_config_view.h"
+@@ -26,7 +27,6 @@
+ #include "common/scene/postprocess_scene.h"
+ #include "common/utils/debug_log.h"
+ 
+-#include "clipboard_public.h"
+ #include "core/vinput.h"
+ 
+ namespace {
+@@ -72,22 +72,7 @@ std::string ExtractSurroundingSelection(fcitx::InputContext* ic) {
+   return text.substr(byte_from, byte_len);
+ }
+ 
+-std::string ExtractClipboardPrimary(fcitx::Instance* instance, fcitx::InputContext* ic) {
+-  if (instance == nullptr || ic == nullptr) {
+-    return {};
+-  }
+-  auto* clipboard = instance->addonManager().addon("clipboard");
+-  if (clipboard == nullptr) {
+-    return {};
+-  }
+-  auto primary = clipboard->call<fcitx::IClipboard::primary>(ic);
+-  if (!fcitx::utf8::validate(primary)) {
+-    return {};
+-  }
+-  return primary;
+-}
+-
+-std::string AcquireContextSelection(fcitx::Instance* instance, fcitx::InputContext* ic) {
++std::string AcquireContextSelection(fcitx::Instance* /*instance*/, fcitx::InputContext* ic) {
+   // Never read clipboard content without explicit user command!
+   // Only extract currently selected text in the active input context.
+   return ExtractSurroundingSelection(ic);
+@@ -179,6 +164,7 @@ void VinputEngine::dispatchRecordingStart(fcitx::InputContext* ic, const fcitx::
+ void VinputEngine::startVoiceRecording(fcitx::InputContext* ic, const fcitx::Key& trigger,
+                                        bool is_command) {
+   if (ic == nullptr) {
++    emitOverlayNotice("unfocused");
+     return;
+   }
+   dismissMenusForVoiceActivity();
+@@ -249,6 +235,86 @@ bool VinputEngine::handleMenuNavigationKeyEvent(fcitx::KeyEvent& keyEvent) {
+   return false;
+ }
+ 
++bool VinputEngine::handleSmartUndoKeyEvent(fcitx::KeyEvent& keyEvent) {
++  if (!smart_undo_.has_value() || keyEvent.isRelease()) {
++    return false;
++  }
++  const auto now = std::chrono::steady_clock::now();
++  if (now - smart_undo_->committed_at > std::chrono::seconds(10)) {
++    smart_undo_.reset();
++    return false;
++  }
++  auto* ic = keyEvent.inputContext();
++  if (ic == nullptr || ic != smart_undo_->ic) {
++    return false;
++  }
++  const auto orig_key = keyEvent.origKey();
++  if (orig_key.isModifier()) {
++    return false;
++  }
++  const auto mods = orig_key.states() & fcitx::KeyState::SimpleMask;
++  const auto sym = orig_key.sym();
++  const bool is_ctrl_z =
++      (mods == fcitx::KeyStates{fcitx::KeyState::Ctrl}) && (sym == FcitxKey_z || sym == FcitxKey_Z);
++  if (!is_ctrl_z) {
++    smart_undo_.reset();
++    emitOverlayNotice("hide");
++    return false;
++  }
++
++  std::string raw = std::move(smart_undo_->raw_asr_text);
++  std::string org = std::move(smart_undo_->organized_text);
++  smart_undo_.reset();
++
++  bool surrounding_matches = false;
++  auto& surrounding = ic->surroundingText();
++  if (surrounding.isValid() && surrounding.cursor() == surrounding.anchor()) {
++    const auto& surr_text = surrounding.text();
++    if (fcitx::utf8::validate(surr_text)) {
++      const auto cursor_bytes =
++          fcitx::utf8::ncharByteLength(surr_text.begin(), surrounding.cursor());
++      if (cursor_bytes >= 0 && static_cast<size_t>(cursor_bytes) >= org.size() &&
++          std::string_view(surr_text).substr(static_cast<size_t>(cursor_bytes) - org.size(),
++                                             org.size()) == org) {
++        surrounding_matches = true;
++      }
++    }
++  }
++
++  const auto org_len = static_cast<unsigned int>(fcitx::utf8::length(org));
++  if (surrounding_matches && org_len > 0) {
++    ic->deleteSurroundingText(-static_cast<int>(org_len), org_len);
++    suppressNextCommitContext(raw);
++    ic->commitString(raw);
++    keyEvent.filterAndAccept();
++    emitOverlayNotice("undo_done");
++    return true;
++  }
++
++  // Electron/Chromium without surroundingText: let Ctrl+Z reach the app so it
++  // undoes the single commitString(org) atomically, then recommit raw ASR text.
++  const auto fire_at_usec = fcitx::now(kDefaultClock) + 45ULL * 1000ULL;
++  smart_undo_recommit_ic_ = ic->watch();
++  const std::weak_ptr<bool> token = lifetime_token_;
++  smart_undo_recommit_timer_ = instance_->eventLoop().addTimeEvent(
++      kDefaultClock, fire_at_usec, 0,
++      [this, token, raw = std::move(raw)](fcitx::EventSourceTime*, uint64_t) {
++        if (token.expired()) {
++          return false;
++        }
++        auto* target_ic = smart_undo_recommit_ic_.get();
++        smart_undo_recommit_ic_.unwatch();
++        if (target_ic != nullptr && target_ic->hasFocus()) {
++          suppressNextCommitContext(raw);
++          target_ic->commitString(raw);
++          emitOverlayNotice("undo_done");
++        }
++        return false;
++      });
++  smart_undo_recommit_timer_->setOneShot();
++  return true;
++}
++
+ VinputEngine::HotkeyMatch VinputEngine::classifyHotkey(const fcitx::Key& event_key,
+                                                        bool is_release) const {
+   struct HotkeyBinding {
+@@ -345,6 +411,11 @@ void VinputEngine::handleHotkeyDown(fcitx::KeyEvent& keyEvent, fcitx::InputConte
+   held_press_time_ = now;
+ 
+   if (match.role == HotkeyRole::Trigger || match.role == HotkeyRole::Command) {
++    if (ic == nullptr) {
++      emitOverlayNotice("unfocused");
++      keyEvent.filterAndAccept();
++      return;
++    }
+     const auto trigger_mode = *config_.triggerMode;
+     if (trigger_mode == TriggerMode::Hold || trigger_mode == TriggerMode::Both) {
+       startVoiceRecording(ic, match.matched_key, match.is_command);
+@@ -453,6 +524,26 @@ void VinputEngine::handleKeyEvent(fcitx::Event& event) {
+   if (handleMenuNavigationKeyEvent(keyEvent)) {
+     return;
+   }
++  if (handleSmartUndoKeyEvent(keyEvent)) {
++    return;
++  }
++
++  if (!keyEvent.isRelease()) {
++    const auto orig_key = keyEvent.origKey();
++    if (orig_key.sym() == FcitxKey_BackSpace &&
++        (orig_key.states() & fcitx::KeyState::SimpleMask) == fcitx::KeyStates{}) {
++      noteVoiceEditBackspace(ic);
++    } else if (!orig_key.isModifier() && last_voice_commit_ &&
++               (last_voice_commit_->backspaces == 0 ||
++                orig_key.sym() == FcitxKey_Left || orig_key.sym() == FcitxKey_Right ||
++                orig_key.sym() == FcitxKey_Up || orig_key.sym() == FcitxKey_Down ||
++                orig_key.sym() == FcitxKey_Home || orig_key.sym() == FcitxKey_End ||
++                orig_key.sym() == FcitxKey_Return || orig_key.sym() == FcitxKey_KP_Enter ||
++                orig_key.sym() == FcitxKey_Tab || orig_key.sym() == FcitxKey_Escape ||
++                orig_key.sym() == FcitxKey_Delete)) {
++      last_voice_commit_.reset();
++    }
++  }
+ 
+   const auto event_key = keyEvent.origKey().normalize();
+   const auto hotkey_match = classifyHotkey(event_key, keyEvent.isRelease());
+diff --git a/src/common/dbus/dbus_interface.h b/src/common/dbus/dbus_interface.h
+index ed305d1..f2e77e1 100644
+--- a/src/common/dbus/dbus_interface.h
++++ b/src/common/dbus/dbus_interface.h
+@@ -20,10 +20,13 @@ constexpr const char* kMethodReloadAsrBackend = "ReloadAsrBackend";
+ constexpr const char* kMethodStartClient = "StartClient";
+ constexpr const char* kMethodStopClient = "StopClient";
+ constexpr const char* kMethodGetClientStatuses = "GetClientStatuses";
++inline constexpr const char* kMethodEmitOverlayNotice = "EmitOverlayNotice";
+ 
+ constexpr const char* kSignalRecognitionResult = "RecognitionResult";
+ constexpr const char* kSignalRecognitionPartial = "RecognitionPartial";
+ constexpr const char* kSignalStatusChanged = "StatusChanged";
++inline constexpr const char* kSignalAudioLevel = "AudioLevel";
++inline constexpr const char* kSignalOverlayNotice = "OverlayNotice";
+ 
+ constexpr const char* kErrorOperationFailed = "org.fcitx.Vinput.Error.OperationFailed";
+ constexpr const char* kStatusIdle = "idle";
+diff --git a/src/daemon/asr/backends/command_streaming_backend.cpp b/src/daemon/asr/backends/command_streaming_backend.cpp
+index 7734132..22c4595 100644
+--- a/src/daemon/asr/backends/command_streaming_backend.cpp
++++ b/src/daemon/asr/backends/command_streaming_backend.cpp
+@@ -65,6 +65,8 @@ public:
+ 
+   ~CommandStreamingSession() override { Terminate(); }
+ 
++  bool Start(std::string* error) override { return EnsureStarted(error); }
++
+   bool PushAudio(std::span<const int16_t> pcm, std::string* error) override {
+     if (finished_) {
+       if (error != nullptr) {
+@@ -141,6 +143,15 @@ public:
+       }
+     }
+ 
++    if (completed_ && !saw_final_text_ && !child_exited_) {
++      const Clock::time_point exit_deadline = Clock::now() + std::chrono::milliseconds(150);
++      while (!child_exited_ && !HasTimedOut(exit_deadline)) {
++        if (!DrainEvents(std::chrono::milliseconds(RemainingMs(exit_deadline, 15)), nullptr)) {
++          break;
++        }
++      }
++    }
++
+     bool grace_pump_failed = false;
+     if (saw_final_text_) {
+       const Clock::time_point grace_deadline =
+@@ -156,7 +167,8 @@ public:
+ 
+     DrainEvents(std::chrono::milliseconds(0), nullptr);
+ 
+-    if (!saw_final_text_ && !saw_error_ && !cancelled_ && !killed_by_us_) {
++    if (!saw_final_text_ && !saw_error_ && !cancelled_ && !killed_by_us_ &&
++        (!completed_ || (child_exited_ && exit_code_ != 0))) {
+       QueueError("Streaming ASR provider returned no text.");
+     }
+     QueueCompleted();
+diff --git a/src/daemon/asr/runtime/async_recognition_session.cpp b/src/daemon/asr/runtime/async_recognition_session.cpp
+index aa19a25..4b6a61c 100644
+--- a/src/daemon/asr/runtime/async_recognition_session.cpp
++++ b/src/daemon/asr/runtime/async_recognition_session.cpp
+@@ -135,8 +135,15 @@ std::size_t AsyncRecognitionSession::DroppedSamples() const {
+ }
+ 
+ void AsyncRecognitionSession::SetWakeCallback(WakeCallback callback) {
+-  const std::scoped_lock lock(mutex_);
+-  wake_callback_ = std::move(callback);
++  bool should_wake = false;
++  {
++    const std::scoped_lock lock(mutex_);
++    wake_callback_ = std::move(callback);
++    should_wake = backend_failed_ || !events_.empty();
++  }
++  if (should_wake) {
++    InvokeWakeCallback();
++  }
+ }
+ 
+ std::optional<std::string> AsyncRecognitionSession::FailureError() const {
+@@ -184,6 +191,40 @@ void AsyncRecognitionSession::Complete(bool success, std::string error) {
+ }
+ 
+ void AsyncRecognitionSession::Run() {
++  {
++    bool cancelled_before_start = false;
++    {
++      const std::scoped_lock lock(mutex_);
++      cancelled_before_start = cancel_requested_;
++    }
++    if (!cancelled_before_start) {
++      std::string start_error;
++      if (!backend_->Start(&start_error)) {
++        auto backend_events = backend_->PollEvents();
++        {
++          const std::scoped_lock lock(mutex_);
++          error_ = start_error.empty() ? "Streaming backend failed to start." : start_error;
++          backend_failed_ = true;
++          cancel_requested_ = true;
++          queue_.clear();
++          queued_samples_ = 0;
++        }
++        AppendEvents(std::move(backend_events));
++        InvokeWakeCallback();
++        backend_->Cancel();
++        AppendEvents(backend_->PollEvents());
++        std::string final_error;
++        {
++          const std::scoped_lock lock(mutex_);
++          final_error = error_;
++        }
++        Complete(false, std::move(final_error));
++        return;
++      }
++      AppendEvents(backend_->PollEvents());
++    }
++  }
++
+   while (true) {
+     std::vector<int16_t> chunk;
+     bool finish = false;
+diff --git a/src/daemon/asr/runtime/recognition_contract.h b/src/daemon/asr/runtime/recognition_contract.h
+index 78b81e6..f71a924 100644
+--- a/src/daemon/asr/runtime/recognition_contract.h
++++ b/src/daemon/asr/runtime/recognition_contract.h
+@@ -56,6 +56,7 @@ public:
+   RecognitionSession(RecognitionSession&&) = delete;
+   RecognitionSession& operator=(RecognitionSession&&) = delete;
+ 
++  virtual bool Start(std::string* /*error*/) { return true; }
+   virtual bool PushAudio(std::span<const int16_t> pcm, std::string* error) = 0;
+   virtual bool PushAudio(std::span<const float> samples, std::string* error);
+   virtual bool Finish(std::string* error) = 0;
+diff --git a/src/daemon/audio/audio_capture.cpp b/src/daemon/audio/audio_capture.cpp
+index 4417431..344f0cd 100644
+--- a/src/daemon/audio/audio_capture.cpp
++++ b/src/daemon/audio/audio_capture.cpp
+@@ -76,10 +76,11 @@ bool AudioCapture::StreamReuseEnabled() {
+ 
+ long AudioCapture::IdleDestroyMs() {
+   // Keep an inactive connected stream briefly after stop so a cold re-press
+-  // can set_active instead of full reconnect. Default 15s. 0 = destroy ASAP.
++  // can set_active instead of full reconnect. Default 120s. 0 = destroy ASAP.
++  constexpr long kDefaultIdleDestroyMs = 120000;
+   const char* value = std::getenv("VINPUT_CAPTURE_IDLE_DESTROY_MS");
+   if (value == nullptr || value[0] == '\0') {
+-    return 15000;
++    return kDefaultIdleDestroyMs;
+   }
+   std::string_view sv(value);
+   while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+@@ -92,12 +93,12 @@ long AudioCapture::IdleDestroyMs() {
+     sv.remove_suffix(1);
+   }
+   if (sv.empty()) {
+-    return 15000;
++    return kDefaultIdleDestroyMs;
+   }
+   long parsed = 0;
+   const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+   if (ec != std::errc{} || ptr != sv.data() + sv.size() || parsed < 0) {
+-    return 15000;
++    return kDefaultIdleDestroyMs;
+   }
+   // Cap to 10 minutes to avoid accidental always-on connect.
+   return std::min(parsed, 600000L);
+diff --git a/src/daemon/postprocess/post_processor.cpp b/src/daemon/postprocess/post_processor.cpp
+index e1c8250..275de76 100644
+--- a/src/daemon/postprocess/post_processor.cpp
++++ b/src/daemon/postprocess/post_processor.cpp
+@@ -335,7 +335,7 @@ BuildOpenAiHttpRequest(const std::string& url, std::string request_body,
+ 
+ bool ValidateHttpExecution(const vinput::net::HttpResponse& res, bool is_cancelled,
+                            const LlmProvider& provider, const std::string& url,
+-                           std::string* error_out) {
++                           std::string* error_out, bool suppress_transport_error = true) {
+   if (res.cancelled || is_cancelled) {
+     VLOG_DEBUG("LLM request provider={} url={} cancelled after {:.1f}ms",
+                provider.id.empty() ? "(unnamed)" : provider.id, url, res.total_time_ms);
+@@ -346,12 +346,17 @@ bool ValidateHttpExecution(const vinput::net::HttpResponse& res, bool is_cancell
+   }
+ 
+   if (!res.error_message.empty()) {
+-    const std::string msg = std::string(_("LLM request failed.")) + "\n" + res.error_message;
+-    VLOG_ERROR("LLM request provider={} url={} failed after {:.1f}ms: {}",
+-               provider.id.empty() ? "(unnamed)" : provider.id, url, res.total_time_ms,
+-               res.error_message);
++    VLOG_WARN("LLM request provider={} url={} failed after {:.1f}ms (falling back to raw ASR): {}",
++              provider.id.empty() ? "(unnamed)" : provider.id, url, res.total_time_ms,
++              res.error_message);
+     if (error_out != nullptr) {
+-      *error_out = msg;
++      if (suppress_transport_error) {
++        // Transient network/timeout errors in dictation fall back cleanly to raw ASR text
++        // without triggering noisy desktop error banners.
++        error_out->clear();
++      } else {
++        *error_out = res.error_message;
++      }
+     }
+     return false;
+   }
+@@ -364,7 +369,8 @@ RewriteWithOpenAiCompatible(const std::string& text, const vinput::scene::Defini
+                             std::string* error_out, const std::string& task_prompt = {},
+                             const std::atomic<bool>* shutdown_flag = nullptr,
+                             const std::atomic<bool>* request_cancel_flag = nullptr,
+-                            std::string_view asr_var = {}, std::string_view selected_var = {}) {
++                            std::string_view asr_var = {}, std::string_view selected_var = {},
++                            bool is_command_mode = false) {
+   const auto is_cancelled = [&]() noexcept {
+     return IsCancellationRequested(shutdown_flag, request_cancel_flag);
+   };
+@@ -402,7 +408,8 @@ RewriteWithOpenAiCompatible(const std::string& text, const vinput::scene::Defini
+                                     });
+ 
+   const auto res = vinput::net::HttpClient::Instance().Request(req);
+-  if (!ValidateHttpExecution(res, is_cancelled(), provider, url, error_out)) {
++  if (!ValidateHttpExecution(res, is_cancelled(), provider, url, error_out,
++                             /*suppress_transport_error=*/!is_command_mode)) {
+     return std::nullopt;
+   }
+ 
+@@ -597,7 +604,7 @@ ExecuteCommandRewrite(const std::string& normalized_asr, const std::string& sele
+     }
+     return RewriteWithOpenAiCompatible("", command_scene, *provider, max_candidates, error_out,
+                                        *task_prompt, shutting_down, cancel_flag, asr_var,
+-                                       selected_var);
++                                       selected_var, /*is_command_mode=*/true);
+   }
+ 
+   const glz::json_t cmd_input = {
+diff --git a/src/daemon/runtime/daemon_runtime_controller.cpp b/src/daemon/runtime/daemon_runtime_controller.cpp
+index 2770b74..14b4d2a 100644
+--- a/src/daemon/runtime/daemon_runtime_controller.cpp
++++ b/src/daemon/runtime/daemon_runtime_controller.cpp
+@@ -277,6 +277,7 @@ DbusService::MethodResult DaemonRuntimeController::CancelOperation(bool ime, boo
+   }
+ 
+   if (stop_capture) {
++    EmitAudioLevelZeroIfActive();
+     capture_->StopAndGetBuffer();
+     RestoreOutputIfDucked();
+   }
+@@ -390,6 +391,8 @@ DaemonRuntimeController::StartRecordingInternal(bool ime, bool is_command,
+     start_recording_in_progress_ = true;
+     // Accept early mic callbacks into the startup buffer until CreateSession
+     // completes. They must not be discarded before the backend is ready.
++    last_audio_level_emit_ = {};
++    audio_level_active_.store(true, std::memory_order_release);
+     accepting_chunks_.store(true, std::memory_order_relaxed);
+   }
+ 
+@@ -417,6 +420,7 @@ DaemonRuntimeController::StartRecordingInternal(bool ime, bool is_command,
+       accepting_chunks_.store(false, std::memory_order_relaxed);
+       audio_buffer_.Clear();
+     }
++    EmitAudioLevelZeroIfActive();
+     VLOG_WARN("{}", message);
+     return DbusService::MethodResult::Failure(message);
+   }
+@@ -437,6 +441,7 @@ DaemonRuntimeController::StartRecordingInternal(bool ime, bool is_command,
+       accepting_chunks_.store(false, std::memory_order_relaxed);
+       audio_buffer_.Clear();
+     }
++    EmitAudioLevelZeroIfActive();
+     RestoreOutputIfDucked();
+     ScheduleCaptureStopOnMainThread();
+     VLOG_WARN("{}", message);
+@@ -495,6 +500,7 @@ DaemonRuntimeController::StartRecordingInternal(bool ime, bool is_command,
+   }
+ 
+   if (abort_started_capture) {
++    EmitAudioLevelZeroIfActive();
+     capture_->EndRecording();
+     RestoreOutputIfDucked();
+     ScheduleCaptureStopOnMainThread();
+@@ -536,11 +542,37 @@ void DaemonRuntimeController::DrainIncomingAudio() {
+   }
+ }
+ 
++void DaemonRuntimeController::EmitAudioLevelZeroIfActive() {
++  if (audio_level_active_.exchange(false, std::memory_order_acq_rel)) {
++    last_audio_level_emit_ = {};
++    if (dbus_ != nullptr) {
++      dbus_->EmitAudioLevel(0.0);
++    }
++  }
++}
++
+ void DaemonRuntimeController::HandleIncomingAudio(std::span<const int16_t> pcm) {
+   if (!accepting_chunks_.load(std::memory_order_relaxed) || pcm.empty()) {
+     return;
+   }
+ 
++  if (dbus_ != nullptr) {
++    constexpr auto kAudioLevelEmitInterval = std::chrono::milliseconds(28);
++    const auto now = std::chrono::steady_clock::now();
++    if (last_audio_level_emit_ == std::chrono::steady_clock::time_point{} ||
++        (now - last_audio_level_emit_) >= kAudioLevelEmitInterval) {
++      last_audio_level_emit_ = now;
++      double sum_sq = 0.0;
++      for (const int16_t sample : pcm) {
++        const double norm = static_cast<double>(sample) / 32768.0;
++        sum_sq += norm * norm;
++      }
++      const double rms = std::sqrt(sum_sq / static_cast<double>(pcm.size()));
++      const double level = std::clamp(rms * 4.5, 0.0, 1.0);
++      dbus_->EmitAudioLevel(level);
++    }
++  }
++
+   // AudioCapture starts before CreateSession. Until the session is ready,
+   // collect every callback in order under the same state mutex used to
+   // atomically install the live session.
+@@ -650,6 +682,7 @@ bool DaemonRuntimeController::FailActiveSession(
+     session_lifecycle_.CancelAndRetireSession(std::move(session_to_cancel));
+   }
+ 
++  EmitAudioLevelZeroIfActive();
+   NotifyStatusChanged(vinput::dbus::Status::Error);
+   dbus_->EmitDesktopNotification(
+       vinput::daemon::notify::MakeDaemonErrorNotification(error_message));
+@@ -716,6 +749,7 @@ DbusService::MethodResult DaemonRuntimeController::StopRecording(bool ime,
+   }
+ 
+   if (stop_capture) {
++    EmitAudioLevelZeroIfActive();
+     // StopAndGetBuffer ends recording and deactivates/reuses the stream.
+     // Avoid a prior EndRecording() so idle-grace is scheduled once.
+     if (const auto first_buffer_ms = capture_->FirstBufferLatencyMs()) {
+diff --git a/src/daemon/runtime/daemon_runtime_controller.h b/src/daemon/runtime/daemon_runtime_controller.h
+index fef6f5f..c0365c4 100644
+--- a/src/daemon/runtime/daemon_runtime_controller.h
++++ b/src/daemon/runtime/daemon_runtime_controller.h
+@@ -85,6 +85,7 @@ private:
+   void MaybeApplyPendingAsrBackendReload();
+   void DrainIncomingAudio();
+   void HandleIncomingAudio(std::span<const int16_t> pcm);
++  void EmitAudioLevelZeroIfActive();
+   void PollActiveSessionEvents();
+   bool FailActiveSession(const std::shared_ptr<vinput::daemon::asr::RecognitionSession>& session,
+                          const std::string& error_message);
+@@ -113,6 +114,8 @@ private:
+   std::string latest_final_text_;
+   std::optional<std::chrono::steady_clock::time_point> recording_started_at_;
+   std::optional<std::chrono::steady_clock::time_point> first_non_silent_at_;
++  std::chrono::steady_clock::time_point last_audio_level_emit_{};
++  std::atomic<bool> audio_level_active_{false};
+   bool first_partial_logged_ = false;
+   bool start_recording_in_progress_ = false;
+   bool pending_asr_backend_reload_ = false;
+diff --git a/src/daemon/runtime/dbus_service.cpp b/src/daemon/runtime/dbus_service.cpp
+index 1c4d35e..8d08a94 100644
+--- a/src/daemon/runtime/dbus_service.cpp
++++ b/src/daemon/runtime/dbus_service.cpp
+@@ -73,9 +73,13 @@ static const sd_bus_vtable vtable[] = {
+                   SD_BUS_VTABLE_UNPRIVILEGED),
+     SD_BUS_METHOD(kMethodGetClientStatuses, "", "a(sbx)", &DbusService::handleGetClientStatuses,
+                   SD_BUS_VTABLE_UNPRIVILEGED),
++    SD_BUS_METHOD(kMethodEmitOverlayNotice, "s", "", &DbusService::handleEmitOverlayNotice,
++                  SD_BUS_VTABLE_UNPRIVILEGED),
+     SD_BUS_SIGNAL(kSignalRecognitionResult, "s", 0),
+     SD_BUS_SIGNAL(kSignalRecognitionPartial, "s", 0),
+     SD_BUS_SIGNAL(kSignalStatusChanged, "s", 0),
++    SD_BUS_SIGNAL(kSignalAudioLevel, "d", 0),
++    SD_BUS_SIGNAL(kSignalOverlayNotice, "s", 0),
+     SD_BUS_VTABLE_END,
+ };
+ 
+@@ -155,6 +159,11 @@ void DbusService::FlushEmitQueue() {
+     } else if (item.type == PendingEmit::Type::Status) {
+       sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalStatusChanged, "s",
+                          item.payload.c_str());
++    } else if (item.type == PendingEmit::Type::AudioLevel) {
++      sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalAudioLevel, "d", item.level);
++    } else if (item.type == PendingEmit::Type::OverlayNotice) {
++      sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalOverlayNotice, "s",
++                         item.payload.c_str());
+     } else if (item.type == PendingEmit::Type::DesktopNotification) {
+       if (!vinput::daemon::notify::SendDesktopNotification(bus_, item.desktop_notification)) {
+         VLOG_WARN("failed to send desktop notification: title='{}'",
+@@ -198,6 +207,20 @@ void DbusService::EmitStatusChanged(const std::string& status) {
+   EnqueueEmit(std::move(item));
+ }
+ 
++void DbusService::EmitAudioLevel(double level) {
++  PendingEmit item;
++  item.type = PendingEmit::Type::AudioLevel;
++  item.level = level;
++  EnqueueEmit(std::move(item));
++}
++
++void DbusService::EmitOverlayNotice(const std::string& notice) {
++  PendingEmit item;
++  item.type = PendingEmit::Type::OverlayNotice;
++  item.payload = notice;
++  EnqueueEmit(std::move(item));
++}
++
+ void DbusService::EmitDesktopNotification(const vinput::notify::Notification& notification) {
+   PendingEmit item;
+   item.type = PendingEmit::Type::DesktopNotification;
+@@ -454,3 +477,18 @@ int DbusService::handleGetClientStatuses(sd_bus_message* m, void* userdata, sd_b
+   sd_bus_message_unref(reply);
+   return r;
+ }
++
++int DbusService::handleEmitOverlayNotice(sd_bus_message* m, void* userdata, sd_bus_error* error) {
++  (void)error;
++  auto* self = static_cast<DbusService*>(userdata);
++  const char* notice = "";
++  const int ret = sd_bus_message_read(m, "s", &notice);
++  if (ret < 0) {
++    VLOG_ERROR("failed to read EmitOverlayNotice payload: {}", strerror(-ret));
++    return ret;
++  }
++  if (notice != nullptr && notice[0] != '\0') {
++    self->EmitOverlayNotice(notice);
++  }
++  return sd_bus_reply_method_return(m, "");
++}
+diff --git a/src/daemon/runtime/dbus_service.h b/src/daemon/runtime/dbus_service.h
+index ab227a8..aca672c 100644
+--- a/src/daemon/runtime/dbus_service.h
++++ b/src/daemon/runtime/dbus_service.h
+@@ -47,6 +47,8 @@ public:
+   void EmitRecognitionResult(const std::string& text);
+   void EmitRecognitionPartial(const std::string& text);
+   void EmitStatusChanged(const std::string& status);
++  void EmitAudioLevel(double level);
++  void EmitOverlayNotice(const std::string& notice);
+   void EmitDesktopNotification(const vinput::notify::Notification& notification);
+ 
+   void SetStartHandler(std::function<MethodResult()> handler);
+@@ -71,6 +73,7 @@ public:
+   static int handleStartClient(sd_bus_message* m, void* userdata, sd_bus_error* error);
+   static int handleStopClient(sd_bus_message* m, void* userdata, sd_bus_error* error);
+   static int handleGetClientStatuses(sd_bus_message* m, void* userdata, sd_bus_error* error);
++  static int handleEmitOverlayNotice(sd_bus_message* m, void* userdata, sd_bus_error* error);
+ 
+ private:
+   sd_bus* bus_ = nullptr;
+@@ -78,9 +81,17 @@ private:
+   int notify_fd_ = -1;
+ 
+   struct PendingEmit {
+-    enum class Type : std::uint8_t { Result, Partial, Status, DesktopNotification };
++    enum class Type : std::uint8_t {
++      Result,
++      Partial,
++      Status,
++      AudioLevel,
++      OverlayNotice,
++      DesktopNotification,
++    };
+     Type type = Type::Result;
+     std::string payload;
++    double level = 0.0;
+     vinput::notify::Notification desktop_notification;
+   };
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0585514..8dc95e0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -5,6 +5,7 @@ vinput_add_test(test_pipewire_target LIBS pipewire_device)
+ 
+ # 1. Addon integration & modifier key tests
+ vinput_add_test(modifier_key_tests LIBS addon_core ENV "XDG_CONFIG_HOME=/tmp/vinput_test_cfg")
++vinput_add_test(test_addon_mouse_safety LIBS addon_core ENV "XDG_CONFIG_HOME=/tmp/vinput_mouse_safety_cfg")
+ vinput_add_test(test_status_poll_gate)
+ target_include_directories(test_status_poll_gate PRIVATE ${CMAKE_SOURCE_DIR}/src/addon)
+ 
+diff --git a/tests/test_addon_mouse_safety.cpp b/tests/test_addon_mouse_safety.cpp
+new file mode 100644
+index 0000000..3b43514
+--- /dev/null
++++ b/tests/test_addon_mouse_safety.cpp
+@@ -0,0 +1,467 @@
++#include <algorithm>
++#include <cstddef>
++#include <cstdlib>
++#include <exception>
++#include <fcitx-config/rawconfig.h>
++#include <fcitx-utils/capabilityflags.h>
++#include <fcitx-utils/key.h>
++#include <fcitx-utils/keysymgen.h>
++#include <fcitx/event.h>
++#include <fcitx/focusgroup.h>
++#include <fcitx/inputcontext.h>
++#include <fcitx/inputcontextmanager.h>
++#include <fcitx/inputpanel.h>
++#include <fcitx/instance.h>
++#include <fcitx/text.h>
++#include <fcitx/userinterface.h>
++#include <filesystem>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <unicodelib_encodings.h>
++#include <unistd.h>
++#include <vector>
++
++#include "common/asr/recognition_result.h"
++#include "common/config/core_config.h"
++#include "common/dbus/dbus_interface.h"
++
++#include "core/vinput.h"
++
++namespace {
++
++void expect(bool condition, const char* message) {
++  if (!condition) {
++    throw std::runtime_error(message);
++  }
++}
++
++size_t CountUtf8Codepoints(std::string_view text) {
++  std::u32string u32;
++  unicode::utf8::decode(text.data(), text.size(), u32);
++  return u32.size();
++}
++
++// Simulates a Wayland text-input-v3 / Chromium / Electron input context:
++// - Tracks exact commitString calls and inline ClientPreedit updates.
++// - Simulates ClientUnfocusCommit: when Reset or FocusOut occurs while the client holds a
++//   non-empty inline composition, the client implicitly commits that composition into dom_text
++//   and clears its own active composition buffer.
++// - Also checks Chromium's Wayland commit-with-active-preedit trap: if commitString were called
++//   while ClientPreedit is non-empty, both would land in dom_text.
++class RecordingTestIC : public fcitx::InputContext {
++public:
++  explicit RecordingTestIC(fcitx::Instance& instance, fcitx::FocusGroup* group = nullptr)
++      : fcitx::InputContext(instance.inputContextManager()) {
++    if (group != nullptr) {
++      setFocusGroup(group);
++    }
++    created();
++  }
++  RecordingTestIC(const RecordingTestIC&) = delete;
++  RecordingTestIC& operator=(const RecordingTestIC&) = delete;
++  RecordingTestIC(RecordingTestIC&&) = delete;
++  RecordingTestIC& operator=(RecordingTestIC&&) = delete;
++  ~RecordingTestIC() override { destroy(); }
++
++  [[nodiscard]] const char* frontend() const override { return "test-wayland"; }
++
++  std::vector<std::string> commits;
++  std::vector<bool> client_preedit_non_empty_at_commit;
++  std::string client_live_preedit;
++  std::string dom_text;
++  int update_preedit_calls = 0;
++  int update_panel_calls = 0;
++  int implicit_unfocus_commits = 0;
++
++  void resetCounters() {
++    commits.clear();
++    client_preedit_non_empty_at_commit.clear();
++    client_live_preedit.clear();
++    dom_text.clear();
++    update_preedit_calls = 0;
++    update_panel_calls = 0;
++    implicit_unfocus_commits = 0;
++  }
++
++  void simulateMouseClickReset() {
++    if (capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit) &&
++        !client_live_preedit.empty()) {
++      dom_text += client_live_preedit;
++      ++implicit_unfocus_commits;
++    }
++    client_live_preedit.clear();
++    reset();
++  }
++
++  void simulateFocusOut() {
++    if (capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit) &&
++        !client_live_preedit.empty()) {
++      dom_text += client_live_preedit;
++      ++implicit_unfocus_commits;
++    }
++    client_live_preedit.clear();
++    focusOut();
++  }
++
++protected:
++  void commitStringImpl(const std::string& text) override {
++    const bool preedit_active = !client_live_preedit.empty() || !inputPanel().clientPreedit().empty();
++    client_preedit_non_empty_at_commit.push_back(preedit_active);
++    commits.push_back(text);
++    // Reproduce Chromium/Electron Wayland double-paste bug if ClientPreedit wasn't cleared first.
++    if (preedit_active) {
++      dom_text += client_live_preedit;
++      client_live_preedit.clear();
++    }
++    dom_text += text;
++  }
++  void deleteSurroundingTextImpl(int, unsigned int) override {}
++  void forwardKeyImpl(const fcitx::ForwardKeyEvent&) override {}
++  void updatePreeditImpl() override {
++    ++update_preedit_calls;
++    client_live_preedit = inputPanel().clientPreedit().toString();
++  }
++};
++
++struct ScopedConfigDir {
++  std::filesystem::path dir;
++  ScopedConfigDir() {
++    std::error_code ec;
++    dir = std::filesystem::temp_directory_path() /
++          ("vinput_inline_safety_test_" + std::to_string(static_cast<long>(getpid())));
++    std::filesystem::create_directories(dir, ec);
++    setenv("XDG_CONFIG_HOME", dir.c_str(), 1);
++  }
++  ~ScopedConfigDir() {
++    std::error_code ec;
++    std::filesystem::remove_all(dir, ec);
++  }
++  ScopedConfigDir(const ScopedConfigDir&) = delete;
++  ScopedConfigDir& operator=(const ScopedConfigDir&) = delete;
++  ScopedConfigDir(ScopedConfigDir&&) = delete;
++  ScopedConfigDir& operator=(ScopedConfigDir&&) = delete;
++};
++
++std::string MakeDictationPayload(const std::string& commit_text,
++                                 const std::string& raw_asr_text = {}) {
++  vinput::result::Payload payload;
++  payload.commitText = commit_text;
++  if (!raw_asr_text.empty() && raw_asr_text != commit_text) {
++    payload.candidates = {
++        {.text = commit_text, .source = vinput::result::kSourceLlm},
++        {.text = raw_asr_text, .source = vinput::result::kSourceAsr},
++    };
++  } else {
++    payload.candidates = {{.text = commit_text, .source = vinput::result::kSourceAsr}};
++  }
++  return vinput::result::Serialize(payload);
++}
++
++void ExpectFloatingPanelEmpty(const RecordingTestIC& ic, const char* context) {
++  expect(ic.inputPanel().preedit().empty(), context);
++  expect(ic.inputPanel().auxUp().empty(), context);
++  expect(ic.inputPanel().auxDown().empty(), context);
++}
++
++void TestZeroFloatingPopupAndClearBeforeCommit(fcitx::Instance& instance,
++                                               fcitx::FocusGroup& group,
++                                               VinputEngine& engine) {
++  std::cout << "--- 1. Testing Zero Floating Popup + Clear-Before-Commit Ordering ---\n";
++  RecordingTestIC ic(instance, &group);
++  expect(!ic.capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText),
++         "Addon must not spoof CapabilityFlag::SurroundingText on created IC");
++
++  ic.setCapabilityFlags(fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
++                                               fcitx::CapabilityFlag::FormattedPreedit,
++                                               fcitx::CapabilityFlag::ClientUnfocusCommit});
++  ic.focusIn();
++
++  engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic);
++  ExpectFloatingPanelEmpty(ic, "Preedit-capable IC must keep floating panel completely empty on Recording");
++  expect(!ic.inputPanel().clientPreedit().empty(), "HEAD inline recording status must show in ClientPreedit");
++
++  const std::string sample = "你这是什么东西呀？垃圾，完了，这是什么玩意";
++  engine.handleRecognitionPartial(sample);
++  ExpectFloatingPanelEmpty(ic, "Preedit-capable IC must keep floating panel completely empty during streaming");
++  expect(ic.inputPanel().clientPreedit().toString() == sample,
++         "Inline speech must render verbatim inside ClientPreedit");
++  expect(ic.inputPanel().clientPreedit().formatAt(0).test(fcitx::TextFormatFlag::Underline),
++         "Inline ClientPreedit must carry Underline format");
++
++  // Duplicate partial must skip redundant updatePreedit.
++  const int calls_before_dup = ic.update_preedit_calls;
++  engine.handleRecognitionPartial(sample);
++  expect(ic.update_preedit_calls == calls_before_dup,
++         "Identical partial must skip redundant updatePreedit");
++
++  engine.handleDaemonStatus(vinput::dbus::kStatusPostprocessing, &ic);
++  ExpectFloatingPanelEmpty(ic, "Postprocessing must NEVER open floating panel on Preedit-capable IC");
++  expect(ic.inputPanel().clientPreedit().toString().find(sample) == 0,
++         "Postprocessing must keep inline speech visible followed by status indicator");
++
++  engine.handleRecognitionResult(MakeDictationPayload(sample));
++  expect(ic.commits.size() == 1 && ic.commits[0] == sample,
++         "Exact phrase must commit ONCE (never 2x)");
++  expect(ic.client_preedit_non_empty_at_commit.size() == 1 &&
++             !ic.client_preedit_non_empty_at_commit[0],
++         "ClientPreedit MUST already be empty before commitString is called");
++  expect(ic.dom_text == sample, "DOM must hold exact utterance once with zero duplication");
++  expect(ic.inputPanel().clientPreedit().empty(), "ClientPreedit must be empty after commit");
++  ExpectFloatingPanelEmpty(ic, "Floating panel must stay empty after commit");
++
++  // Duplicate RecognitionResult signal before Idle must be dropped atomically.
++  engine.handleRecognitionResult(MakeDictationPayload(sample));
++  expect(ic.commits.size() == 1, "Duplicate RecognitionResult must produce 0 extra commits");
++  expect(ic.dom_text == sample, "Duplicate RecognitionResult must not alter DOM");
++  engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic);
++}
++
++void TestLongDictationOneShotWholeParagraphReorg(fcitx::Instance& instance,
++                                                 fcitx::FocusGroup& group,
++                                                 VinputEngine& engine) {
++  std::cout << "--- 2. Testing 400..600 Char Inline Dictation -> One-Shot Whole-Paragraph Reorg ---\n";
++
++  RecordingTestIC ic(instance, &group);
++  ic.setCapabilityFlags(fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
++                                               fcitx::CapabilityFlag::FormattedPreedit,
++                                               fcitx::CapabilityFlag::ClientUnfocusCommit});
++  ic.focusIn();
++
++  engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic);
++
++  const std::string full_speech =
++      "嗯那个就是说过度生命的问题我们之前已经讨论过了，今天先把几百字的语音内容完整录下来。"
++      "在浏览器和桌面受控编辑器里，前五百多字都应该完整地内联显示在输入框里自动换行，不要提前切割成零碎片段。"
++      "因为只有把整段口语完整保留下来，结尾进入智能整理阶段时才能做跨句子的段落重组、纠错与总结提炼！"
++      "如果中间某一句还没说完就提前落定成正文，后面智能整理改写第一句话或者调整段落结构时就完全无法生效了。"
++      "所以正常听写不点鼠标的情况下，全程零提前提交，整个五百多字的语料始终完整呈现并保持稳定不闪屏！"
++      "接下来我们再补充一些关于图表设计、口径核对以及交易系统性能分析的口语内容，确保总字数稳稳超过四百五十字。"
++      "哪怕用户在浏览器或桌面输入框里连续口述四五百字，也必须完整留在输入框内自然换行，不能半途截断更不能只整理最后一句。"
++      "我们还要补充一段完整的技术说明与质量验收背景，确保多话题段落超过四百五十字并保持语义连贯。"
++      "最后按下停止键进入智能整理，官网大模型会对这整段语料一次性重组分段、去除口癖并修正过度声明等识别误差！";
++
++  const size_t full_chars = CountUtf8Codepoints(full_speech);
++  expect(full_chars > 400 && full_chars <= 600, "Test corpus must be 400..600 chars");
++
++  std::u32string full_u32;
++  unicode::utf8::decode(full_speech.data(), full_speech.size(), full_u32);
++  for (size_t pos = 16; pos <= full_u32.size(); pos += 16) {
++    std::string partial;
++    unicode::utf8::encode(full_u32.data(), std::min(pos, full_u32.size()), partial);
++    engine.handleRecognitionPartial(partial);
++    ExpectFloatingPanelEmpty(ic, "No floating panel during 400+ char inline stream");
++    expect(ic.commits.empty(), "Zero premature mid-speech commits when raw_prev == false");
++  }
++  engine.handleRecognitionPartial(full_speech);
++  expect(ic.inputPanel().clientPreedit().toString() == full_speech,
++         "400+ char speech must display 100% verbatim inline");
++
++  engine.handleDaemonStatus(vinput::dbus::kStatusPostprocessing, &ic);
++  ExpectFloatingPanelEmpty(ic, "No floating panel during Postprocessing");
++  expect(ic.inputPanel().clientPreedit().toString().find(full_speech) == 0,
++         "Postprocessing must append status cleanly behind full inline speech");
++
++  const std::string reorganized =
++      "一、核心诉求：彻底修正“过度声明”的交互体验，完整保留整段语音用于一次性全局重组优化。\n\n"
++      "二、内联策略：整段话完整内联显示并自然换行，不提前切割，零悬浮黑框。\n\n"
++      "三、最终落定：停止录音后由官方引擎一次性完成跨句润色与分段提炼。";
++  engine.handleRecognitionResult(MakeDictationPayload(reorganized, full_speech));
++  expect(ic.commits.size() == 1 && ic.commits[0] == reorganized,
++         "Whole-paragraph organize must commit ONCE verbatim");
++  expect(ic.client_preedit_non_empty_at_commit[0] == false,
++         "ClientPreedit MUST be cleared before final commitString");
++  expect(ic.dom_text == reorganized, "DOM must contain only reorganized whole paragraph");
++  engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic);
++}
++
++void TestMouseClickCrimeScenesAndPolls(fcitx::Instance& instance,
++                                       fcitx::FocusGroup& group,
++                                       VinputEngine& engine) {
++  std::cout << "--- 3. Testing Crime Scene #1, #2 (10x clicks + polls), & Mid-Sentence Click ---\n";
++
++  // Crime Scene #1: "表格，有些" / "好吗？" -> "表格有些" / "好吧？"
++  {
++    RecordingTestIC ic(instance, &group);
++    ic.setCapabilityFlags(fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
++                                                 fcitx::CapabilityFlag::FormattedPreedit,
++                                                 fcitx::CapabilityFlag::ClientUnfocusCommit});
++    ic.focusIn();
++
++    engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic);
++    engine.handleRecognitionPartial("这个表格，有些问题好吗？");
++    ic.simulateMouseClickReset();
++    ExpectFloatingPanelEmpty(ic, "Reset must keep floating panel empty");
++    expect(ic.dom_text == "这个表格，有些问题好吗？", "Click absorbed partial into DOM once");
++
++    engine.handleDaemonStatus(vinput::dbus::kStatusInferring, &ic);
++    engine.handleRecognitionResult(MakeDictationPayload("这个表格有些问题好吧？"));
++    expect(ic.commits.empty(), "Crime Scene #1 must emit 0 duplicate commits");
++    expect(ic.dom_text == "这个表格，有些问题好吗？", "Crime Scene #1 DOM has zero duplication");
++    engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic);
++  }
++
++  // Crime Scene #2: "season" -> "Session" + 10x clicks + 10x daemon polls in silence.
++  {
++    RecordingTestIC ic(instance, &group);
++    ic.setCapabilityFlags(fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
++                                                 fcitx::CapabilityFlag::FormattedPreedit,
++                                                 fcitx::CapabilityFlag::ClientUnfocusCommit});
++    ic.focusIn();
++
++    engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic);
++    engine.handleRecognitionPartial("我们今天测试这个season的表现");
++    const int updates_before = ic.update_preedit_calls;
++
++    for (int i = 0; i < 10; ++i) {
++      ic.simulateMouseClickReset();
++      engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic);
++      ExpectFloatingPanelEmpty(ic, "Silence clicks/polls must never spawn floating panel");
++    }
++
++    expect(ic.implicit_unfocus_commits == 1, "Only click #1 absorbs preedit");
++    expect(ic.commits.empty(), "10 clicks + 10 polls must emit 0 commits");
++    expect(ic.update_preedit_calls == updates_before,
++           "Reset and polls in silence must NEVER re-inject ClientPreedit");
++
++    engine.handleRecognitionPartial("我们今天测试这个Session的表现，现在新增一条结论");
++    expect(ic.client_live_preedit == "，现在新增一条结论",
++           "Only genuinely new clause after click enters ClientPreedit");
++
++    engine.handleDaemonStatus(vinput::dbus::kStatusInferring, &ic);
++    engine.handleRecognitionResult(
++        MakeDictationPayload("我们今天测试这个Session的表现，现在新增一条结论。"));
++    expect(ic.commits.size() == 1 && ic.commits[0] == "，现在新增一条结论。",
++           "Final commit appends only new clause once");
++    expect(ic.dom_text == "我们今天测试这个season的表现，现在新增一条结论。",
++           "Crime Scene #2 total DOM must have old clause once + new clause once");
++    engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic);
++  }
++
++  // Mid-sentence click + silence + stop -> 0 stray period.
++  {
++    RecordingTestIC ic(instance, &group);
++    ic.setCapabilityFlags(fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
++                                                 fcitx::CapabilityFlag::FormattedPreedit,
++                                                 fcitx::CapabilityFlag::ClientUnfocusCommit});
++    ic.focusIn();
++
++    engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic);
++    engine.handleRecognitionPartial("今天下午三点开会");
++    ic.simulateMouseClickReset();
++    engine.handleDaemonStatus(vinput::dbus::kStatusInferring, &ic);
++    engine.handleRecognitionResult(MakeDictationPayload("今天下午三点开会。"));
++    expect(ic.commits.empty(), "Pure punctuation tweak after click must emit 0 commits");
++    expect(ic.dom_text == "今天下午三点开会", "0 stray periods after click");
++    engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic);
++  }
++}
++
++void TestTapFocusSwitchAndDeltaAlignment(fcitx::Instance& instance,
++                                         fcitx::FocusGroup& group,
++                                         VinputEngine& engine) {
++  std::cout << "--- 4. Testing Tap-Mode FocusOut->FocusIn + 4-Tier Delta Alignment ---\n";
++  RecordingTestIC ic1(instance, &group);
++  RecordingTestIC ic2(instance, &group);
++  const auto caps = fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
++                                           fcitx::CapabilityFlag::FormattedPreedit,
++                                           fcitx::CapabilityFlag::ClientUnfocusCommit};
++  ic1.setCapabilityFlags(caps);
++  ic2.setCapabilityFlags(caps);
++
++  ic1.focusIn();
++  engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic1);
++  engine.handleRecognitionPartial("在第一个窗口说话");
++
++  ic1.simulateFocusOut();
++  expect(engine.isRecordingActive(), "Tap recording stays active across FocusOut");
++  expect(ic1.dom_text == "在第一个窗口说话", "IC1 absorbed preedit on FocusOut");
++
++  ic2.focusIn();
++  ExpectFloatingPanelEmpty(ic2, "FocusIn must keep floating panel empty");
++  expect(ic2.inputPanel().clientPreedit().empty(),
++         "FocusIn to new IC2 must NOT re-inject old preedit");
++  expect(ic2.update_preedit_calls == 0, "FocusIn to new IC2 emits 0 preedit calls");
++
++  engine.handleRecognitionPartial("在第一个窗口说话，现在切到第二个窗口");
++  expect(ic2.client_live_preedit == "，现在切到第二个窗口",
++         "Only genuinely new clause enters IC2");
++
++  engine.handleRecognitionResult(MakeDictationPayload("在第一个窗口说话，现在切到第二个窗口。"));
++  expect(ic1.commits.empty(), "IC1 gets 0 extra commits");
++  expect(ic2.commits.size() == 1 && ic2.commits[0] == "，现在切到第二个窗口。",
++         "IC2 gets only the new clause once");
++  expect(ic2.client_preedit_non_empty_at_commit[0] == false,
++         "IC2 ClientPreedit cleared before commitString");
++  engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic2);
++
++  // Unfocused IC receives 0 commits on final result.
++  RecordingTestIC ic3(instance, &group);
++  ic3.setCapabilityFlags(caps);
++  ic3.focusIn();
++  engine.handleDaemonStatus(vinput::dbus::kStatusRecording, &ic3);
++  engine.handleRecognitionPartial("失焦测试");
++  ic3.simulateFocusOut();
++  engine.handleRecognitionResult(MakeDictationPayload("失焦测试并且不应该提交新字"));
++  expect(ic3.commits.empty(), "Unfocused IC must receive 0 commits");
++  engine.handleDaemonStatus(vinput::dbus::kStatusIdle, &ic3);
++
++  // 4-tier ComputeUncommittedDelta direct assertions.
++  expect(VinputEngine::ComputeUncommittedDelta("你好世界", "你好") == "世界", "Tier 1 exact");
++  expect(VinputEngine::ComputeUncommittedDelta("表格有些问题", "表格，有些") == "问题",
++         "Tier 2 normalized");
++  expect(VinputEngine::ComputeUncommittedDelta("测试Session的表现，新句", "测试season的表现") == "，新句",
++         "Tier 3 tail anchor");
++  expect(VinputEngine::ComputeUncommittedDelta("彻底重写的短句", "原来完全不同的短句").empty(),
++         "Tier 4 monotonic high-water mark");
++}
++
++void runAllTests() {
++  const ScopedConfigDir sandbox;
++
++  char arg0[] = "vinput-mouse-safety-test";
++  char arg1[] = "--disable=all";
++  char* argv[] = {arg0, arg1, nullptr};
++
++  fcitx::Instance instance(2, argv);
++  instance.initialize();
++  fcitx::FocusGroup focus_group("test", instance.inputContextManager());
++  VinputEngine engine(&instance);
++
++  fcitx::RawConfig cfg;
++  cfg.setValueByPath("TriggerMode", "Tap");
++  cfg.setValueByPath("TriggerKey/0", "Control_R");
++  cfg.setValueByPath("MaxStreamingDisplayWidth", "0");
++  engine.setConfig(cfg);
++
++  CoreConfig core_cfg = LoadCoreConfig();
++  vinput::scene::Definition organize_scene;
++  organize_scene.id = "organize";
++  organize_scene.label = "Smart Organize";
++  organize_scene.raw_prev = false;
++  core_cfg.scenes.definitions.push_back(organize_scene);
++  core_cfg.scenes.activeScene = "organize";
++  expect(SaveCoreConfig(core_cfg), "Failed to save organize raw_prev=false scene");
++  engine.reloadConfig();
++
++  TestZeroFloatingPopupAndClearBeforeCommit(instance, focus_group, engine);
++  TestLongDictationOneShotWholeParagraphReorg(instance, focus_group, engine);
++  TestMouseClickCrimeScenesAndPolls(instance, focus_group, engine);
++  TestTapFocusSwitchAndDeltaAlignment(instance, focus_group, engine);
++
++  std::cout << "\nALL HEAD-RESTORED INLINE + MOUSE-SAFETY TESTS PASSED!\n";
++}
++
++} // namespace
++
++int main() {
++  try {
++    runAllTests();
++  } catch (const std::exception& e) {
++    std::cerr << "TEST FAILED: " << e.what() << '\n';
++    return 1;
++  }
++  return 0;
++}
+diff --git a/tests/test_command_streaming.cpp b/tests/test_command_streaming.cpp
+index 7056435..65093e5 100644
+--- a/tests/test_command_streaming.cpp
++++ b/tests/test_command_streaming.cpp
+@@ -97,10 +97,10 @@ void TestSilentSessionReapsChild() {
+   const int child_pid = ReadPidFileWithRetry(pid_file);
+   ExpectTrue(child_pid > 0, "Failed to read child pid file for silent session");
+ 
+-  // Finish session with no text; returns false because no text was produced
++  // Finish silent session cleanly with no text; exit 0 must not trigger an error popup
+   const bool finish_ok = session->Finish(&error);
+-  ExpectTrue(!finish_ok, "Finish should return false for silent session with no text");
+-  ExpectTrue(!error.empty(), "Error message should not be empty");
++  ExpectTrue(finish_ok, "Finish should succeed cleanly for silent session with no text: " + error);
++  ExpectTrue(error.empty(), "Silent session must produce empty error message");
+ 
+   auto events = session->PollEvents();
+   ExpectTrue(!events.empty(), "Events should not be empty");
+@@ -114,7 +114,7 @@ void TestSilentSessionReapsChild() {
+       saw_completed_event = true;
+     }
+   }
+-  ExpectTrue(saw_error_event, "Expected Error event in silent session");
++  ExpectTrue(!saw_error_event, "Silent session must not queue Error event");
+   ExpectTrue(saw_completed_event, "Expected Completed event in silent session");
+ 
+   // Verify child was reaped and is not a zombie
+@@ -654,12 +654,41 @@ void TestStdoutErrorNotQueuedAsEvent() {
+              "Expected stderr notification body, got " + received_notifications[0].body);
+ }
+ 
++/** Test that Start() eagerly spawns the streaming subprocess before any PushAudio(). */
++void TestStartEagerlySpawnsAndReapsChild() {
++  const std::string pid_file = GetUniquePidFilePath(16);
++  unlink(pid_file.c_str());
++
++  CommandAsrProvider provider;
++  provider.id = "test-eager-start-provider";
++  provider.command = "/bin/sh";
++  provider.args = {"-c", "echo $$ > " + pid_file +
++                             " && echo '{\"type\": \"session_started\"}'"
++                             " && exec sleep 30"};
++  provider.timeoutMs = 5000;
++
++  std::string error;
++  auto backend = vinput::daemon::asr::CreateCommandStreamingBackend(provider, &error);
++  ExpectTrue(backend != nullptr, "CreateCommandStreamingBackend failed: " + error);
++
++  auto session = backend->CreateSession(&error);
++  ExpectTrue(session != nullptr, "CreateSession failed: " + error);
++
++  ExpectTrue(session->Start(&error), "Start() failed: " + error);
++  const int child_pid = ReadPidFileWithRetry(pid_file);
++  ExpectTrue(child_pid > 0, "Start() should eagerly spawn child before PushAudio");
++
++  session->Cancel();
++  AssertChildAlreadyReaped(child_pid);
++}
++
+ } // namespace
+ 
+ int main() {
+   std::cout << "Running command streaming process lifecycle tests...\n";
+   TestImmediateAudioEmission();
+   TestStdoutErrorNotQueuedAsEvent();
++  TestStartEagerlySpawnsAndReapsChild();
+   TestSilentSessionReapsChild();
+   TestDestructionReapsChild();
+   TestFinalTextSessionReapsChild();
+diff --git a/tests/test_post_processor.cpp b/tests/test_post_processor.cpp
+index c0e140e..3a5dd1a 100644
+--- a/tests/test_post_processor.cpp
++++ b/tests/test_post_processor.cpp
+@@ -669,6 +669,36 @@ void TestProcessCommandAdapterFailureFallback() {
+   AssertTrue(payload.candidates.size() == 1, "only raw candidate on failure");
+ }
+ 
++void TestConnectionErrorFallbackCommitsRawSilently() {
++  // Bind an ephemeral loopback port and close it immediately to guarantee ECONNREFUSED.
++  const int fd = socket(AF_INET, SOCK_STREAM, 0);
++  AssertTrue(fd >= 0, "create ephemeral socket");
++  sockaddr_in sin{};
++  sin.sin_family = AF_INET;
++  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  sockaddr sa{};
++  std::memcpy(&sa, &sin, sizeof(sin));
++  AssertTrue(bind(fd, &sa, sizeof(sin)) == 0, "bind ephemeral socket");
++  socklen_t len = sizeof(sa);
++  AssertTrue(getsockname(fd, &sa, &len) == 0, "getsockname ephemeral socket");
++  std::memcpy(&sin, &sa, sizeof(sin));
++  const uint16_t closed_port = ntohs(sin.sin_port);
++  close(fd);
++
++  const CoreConfig config = CreateTestConfig(closed_port, "/v1");
++  auto scene = CreateTestScene();
++  scene.timeout_ms = 2000;
++  const PostProcessor processor;
++
++  std::string error_out = "stale error";
++  const auto payload = processor.Process("raw fallback text", scene, config, &error_out, nullptr);
++
++  AssertTrue(error_out.empty(),
++             "transient connection error must not emit noisy error_out banner");
++  AssertTrue(payload.commitText == "raw fallback text", "fallback commits raw ASR text cleanly");
++  AssertTrue(payload.candidates.size() == 1, "only raw fallback candidate");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -690,6 +720,7 @@ int main() {
+   TestProcessCommandAdapterLineStream();
+   TestProcessCommandAdapterStderrNotification();
+   TestProcessCommandAdapterFailureFallback();
++  TestConnectionErrorFallbackCommitsRawSilently();
+   std::cout << "All PostProcessor unit tests passed!\n";
+   return 0;
+ }
+-- 
+2.56.1
+
