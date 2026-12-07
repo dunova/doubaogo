@@ -67,7 +67,7 @@ class Installation(unittest.TestCase):
             prefix = area / 'local'
             cfg = area / 'config'
             (cfg / 'fcitx5/conf').mkdir(parents=True)
-            (cfg / 'fcitx5/conf/classicui.conf').write_text('Font="PingFang SC 11"\nEnableFractionalScale=True\n')
+            (cfg / 'fcitx5/conf/classicui.conf').write_text('Font="Sans 11"\nEnableFractionalScale=True\n')
             (cfg / 'fcitx5/profile').write_text(
                 '[Groups/0]\nName=Default\nDefaultIM=keyboard-us\n\n'
                 '[Groups/0/Items/0]\nName=keyboard-us\n\n[GroupOrder]\n0=Default\n'
@@ -81,7 +81,7 @@ class Installation(unittest.TestCase):
             changed1 = installer.configure(prefix, cfg, theme='dark')
             self.assertEqual(len(changed1), 4)
             classic = (cfg / 'fcitx5/conf/classicui.conf').read_text()
-            self.assertIn('Font="PingFang SC 11"', classic)
+            self.assertIn('Font="Sans 11"', classic)
             self.assertIn('EnableFractionalScale=False', classic)
             self.assertIn('DarkTheme=Doubao-Official-Dark', classic)
             prof = (cfg / 'fcitx5/profile').read_text()

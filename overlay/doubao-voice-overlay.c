@@ -70,7 +70,7 @@ static void rounded_rect(cairo_t *cr, double x, double y, double w, double h, do
 
 static PangoLayout *make_layout(GtkWidget *w, int px_size, const char *text, gboolean markup) {
     PangoLayout *layout = gtk_widget_create_pango_layout(w, NULL);
-    PangoFontDescription *desc = pango_font_description_from_string("PingFang SC, Noto Sans CJK SC, sans-serif");
+    PangoFontDescription *desc = pango_font_description_from_string("Sans");
     pango_font_description_set_absolute_size(desc, px_size * PANGO_SCALE);
     pango_layout_set_font_description(layout, desc);
     pango_font_description_free(desc);
