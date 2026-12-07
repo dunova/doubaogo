@@ -1,19 +1,22 @@
 #include <cairo.h>
+#include <ctype.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SHADOW_MARGIN 12
-#define NUM_BARS 19
+#define FRAME_MARGIN 4
+#define NUM_BARS 13
 #define FADE_SPEED 7.5
 
 typedef enum {
@@ -26,11 +29,29 @@ typedef enum {
 } OverlayState;
 
 typedef struct {
+    double r;
+    double g;
+    double b;
+} Rgb;
+
+typedef struct {
+    Rgb accent;
+    Rgb accent_dim;
+    Rgb fg;
+    Rgb fg_muted;
+    Rgb rec;
+    Rgb key_fg;
+    Rgb rail_bg;
+    time_t mtime;
+    ino_t ino;
+    gboolean loaded;
+} ThemeColors;
+
+typedef struct {
     GMainLoop *loop;
     GtkWidget *win;
     GtkWidget *area;
-    cairo_surface_t *feather_png;
-    cairo_surface_t *star_png;
+    ThemeColors theme;
     OverlayState state;
     gboolean demo_mode;
     gboolean hiding;
@@ -39,6 +60,8 @@ typedef struct {
     double anim_t;
     double target_level;
     double smooth_level;
+    double noise_floor;
+    double peak_ref;
     double bars[NUM_BARS];
     int pill_w;
     int pill_h;
@@ -57,49 +80,195 @@ static const char *OVERLAY_XML =
     "<method name='Hide'/>"
     "</interface></node>";
 
-static void rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
-    if (r > w * 0.5) r = w * 0.5;
-    if (r > h * 0.5) r = h * 0.5;
-    cairo_new_sub_path(cr);
-    cairo_arc(cr, x + w - r, y + r, r, -M_PI * 0.5, 0.0);
-    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, M_PI * 0.5);
-    cairo_arc(cr, x + r, y + h - r, r, M_PI * 0.5, M_PI);
-    cairo_arc(cr, x + r, y + r, r, M_PI, M_PI * 1.5);
-    cairo_close_path(cr);
+static gboolean parse_hex_rgb(const char *s, Rgb *out) {
+    if (!s) return FALSE;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s != '#') return FALSE;
+    s++;
+    unsigned int vals[6];
+    for (int i = 0; i < 6; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') vals[i] = (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') vals[i] = (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') vals[i] = (unsigned int)(c - 'A' + 10);
+        else return FALSE;
+    }
+    if (s[6] != '\0' && !isspace((unsigned char)s[6]) && s[6] != '"' && s[6] != '\'')
+        return FALSE;
+    out->r = (double)((vals[0] << 4) | vals[1]) / 255.0;
+    out->g = (double)((vals[2] << 4) | vals[3]) / 255.0;
+    out->b = (double)((vals[4] << 4) | vals[5]) / 255.0;
+    return TRUE;
 }
 
-static PangoLayout *make_layout(GtkWidget *w, int px_size, const char *text, gboolean markup) {
+static void apply_derived_theme(ThemeColors *th) {
+    double lum = 0.2126 * th->accent.r + 0.7152 * th->accent.g + 0.0722 * th->accent.b;
+    if (lum >= 0.5)
+        th->key_fg = (Rgb){ 0.0, 0.0, 0.0 };
+    else
+        th->key_fg = (Rgb){ 1.0, 1.0, 1.0 };
+    th->accent_dim = (Rgb){ th->accent.r * 0.52, th->accent.g * 0.52, th->accent.b * 0.52 };
+    th->rail_bg = (Rgb){ th->accent.r * 0.18, th->accent.g * 0.18, th->accent.b * 0.18 };
+}
+
+static char *build_theme_colors_path(void) {
+    const char *state_home = g_getenv("XDG_STATE_HOME");
+    if (state_home && *state_home)
+        return g_build_filename(state_home, "omarchy", "current", "theme", "colors.toml", NULL);
+    return g_build_filename(g_get_home_dir(), ".local", "state", "omarchy", "current", "theme", "colors.toml", NULL);
+}
+
+static gboolean extract_toml_hex(const char *line, const char *key, Rgb *out) {
+    const char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '#' || *p == '[' || *p == '\0') return FALSE;
+    size_t klen = strlen(key);
+    if (strncmp(p, key, klen) != 0) return FALSE;
+    p += klen;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '=') return FALSE;
+    p++;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '"' || *p == '\'') p++;
+    return parse_hex_rgb(p, out);
+}
+
+static void refresh_theme(App *app, gboolean force) {
+    char *path = build_theme_colors_path();
+    struct stat st;
+    int st_rc = stat(path, &st);
+    if (!force && app->theme.loaded && st_rc == 0 &&
+        st.st_mtime == app->theme.mtime && st.st_ino == app->theme.ino) {
+        g_free(path);
+        return;
+    }
+
+    ThemeColors th = {0};
+    parse_hex_rgb("#8bcbb1", &th.accent);
+    parse_hex_rgb("#dfede5", &th.fg);
+    parse_hex_rgb("#91ad9f", &th.fg_muted);
+    parse_hex_rgb("#d88d91", &th.rec);
+
+    gchar *contents = NULL;
+    gsize len = 0;
+    if (g_file_get_contents(path, &contents, &len, NULL) && contents) {
+        gboolean has_dark_fg = FALSE;
+        gchar **lines = g_strsplit(contents, "\n", -1);
+        for (int i = 0; lines && lines[i]; i++) {
+            const char *ln = lines[i];
+            if (extract_toml_hex(ln, "accent", &th.accent)) continue;
+            if (extract_toml_hex(ln, "foreground", &th.fg)) continue;
+            if (extract_toml_hex(ln, "dark_foreground", &th.fg_muted)) {
+                has_dark_fg = TRUE;
+                continue;
+            }
+            if (!has_dark_fg && extract_toml_hex(ln, "muted", &th.fg_muted)) continue;
+            extract_toml_hex(ln, "red", &th.rec);
+        }
+        g_strfreev(lines);
+        g_free(contents);
+    }
+
+    const char *env_accent = g_getenv("DOUBAO_OVERLAY_ACCENT");
+    if (env_accent && *env_accent)
+        parse_hex_rgb(env_accent, &th.accent);
+
+    apply_derived_theme(&th);
+    if (st_rc == 0) {
+        th.mtime = st.st_mtime;
+        th.ino = st.st_ino;
+    }
+    th.loaded = TRUE;
+    app->theme = th;
+    g_free(path);
+}
+
+static PangoLayout *make_layout(GtkWidget *w, const char *family, double px_size, const char *text) {
     PangoLayout *layout = gtk_widget_create_pango_layout(w, NULL);
-    PangoFontDescription *desc = pango_font_description_from_string("Sans");
-    pango_font_description_set_absolute_size(desc, px_size * PANGO_SCALE);
+    PangoFontDescription *desc = pango_font_description_from_string(family);
+    pango_font_description_set_absolute_size(desc, (int)(px_size * PANGO_SCALE));
     pango_layout_set_font_description(layout, desc);
     pango_font_description_free(desc);
-    if (markup)
-        pango_layout_set_markup(layout, text, -1);
-    else
-        pango_layout_set_text(layout, text, -1);
+    pango_layout_set_text(layout, text, -1);
     return layout;
 }
 
-static const char *toast_text(OverlayState st, int *px_size, gboolean *is_markup) {
-    *is_markup = FALSE;
-    switch (st) {
-    case STATE_TOAST_UNDO:
-        *px_size = 12;
-        *is_markup = TRUE;
-        return "<span foreground='#FFFFFF' alpha='85%'>已智能整理，按 </span>"
-               "<span foreground='#5B8CFF' weight='semibold'>Ctrl+Z</span>"
-               "<span foreground='#FFFFFF' alpha='85%'> 可恢复原文</span>";
-    case STATE_TOAST_UNDO_DONE:
-        *px_size = 12;
-        return "已恢复原文";
-    case STATE_TOAST_UNFOCUSED:
-        *px_size = 13;
-        return "请点击输入框后再唤起语音";
-    default:
-        *px_size = 13;
-        return "智能整理中";
+static void measure_text(GtkWidget *w, const char *family, double px_size, const char *text, int *out_w, int *out_h) {
+    PangoLayout *layout = make_layout(w, family, px_size, text);
+    pango_layout_get_pixel_size(layout, out_w, out_h);
+    g_object_unref(layout);
+}
+
+static void draw_text_at(cairo_t *cr, GtkWidget *w, const char *family, double px_size,
+                         const char *text, double x, double cy, Rgb color, double alpha) {
+    int tw = 0, th = 0;
+    PangoLayout *layout = make_layout(w, family, px_size, text);
+    pango_layout_get_pixel_size(layout, &tw, &th);
+    cairo_set_source_rgba(cr, color.r, color.g, color.b, alpha);
+    cairo_move_to(cr, x, cy - (double)th * 0.5);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+}
+
+static void draw_pixel_matrix(cairo_t *cr, double cx, double cy, const ThemeColors *th,
+                              double anim_t, double alpha) {
+    static const double dx[4] = { -1.0, 1.0, 1.0, -1.0 };
+    static const double dy[4] = { -1.0, -1.0, 1.0, 1.0 };
+    const double sq = 4.5;
+    const double offset = (sq + 2.0) * 0.5;
+    double active_f = fmod(anim_t * 3.2, 4.0);
+    if (active_f < 0.0) active_f += 4.0;
+
+    for (int i = 0; i < 4; i++) {
+        double d1 = fmod(active_f - (double)i + 4.0, 4.0);
+        double d2 = fmod((double)i - active_f + 4.0, 4.0);
+        double d = (d1 < d2) ? d1 : d2;
+        if (d < 0.75) {
+            cairo_set_source_rgba(cr, th->accent.r, th->accent.g, th->accent.b, alpha);
+        } else if (d < 1.5) {
+            cairo_set_source_rgba(cr, th->accent.r, th->accent.g, th->accent.b, 0.55 * alpha);
+        } else {
+            cairo_set_source_rgba(cr, th->accent_dim.r, th->accent_dim.g, th->accent_dim.b, 0.85 * alpha);
+        }
+        double px = cx + dx[i] * offset - sq * 0.5;
+        double py = cy + dy[i] * offset - sq * 0.5;
+        cairo_rectangle(cr, floor(px + 0.5), floor(py + 0.5), sq, sq);
+        cairo_fill(cr);
     }
+}
+
+static void draw_undo_glyph(cairo_t *cr, double cx, double cy, Rgb color, double alpha) {
+    const double s = 11.0;
+    cairo_save(cr);
+    cairo_set_source_rgba(cr, color.r, color.g, color.b, alpha);
+    cairo_set_line_width(cr, 1.5);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+    cairo_move_to(cr, cx - s * 0.35, cy - s * 0.12);
+    cairo_line_to(cr, cx + s * 0.30, cy - s * 0.12);
+    cairo_line_to(cr, cx + s * 0.30, cy + s * 0.25);
+    cairo_line_to(cr, cx - s * 0.20, cy + s * 0.25);
+    cairo_stroke(cr);
+
+    cairo_move_to(cr, cx - s * 0.15, cy - s * 0.32);
+    cairo_line_to(cr, cx - s * 0.38, cy - s * 0.12);
+    cairo_line_to(cr, cx - s * 0.15, cy + s * 0.08);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+static void draw_check_glyph(cairo_t *cr, double cx, double cy, Rgb color, double alpha) {
+    const double s = 10.0;
+    cairo_save(cr);
+    cairo_set_source_rgba(cr, color.r, color.g, color.b, alpha);
+    cairo_set_line_width(cr, 1.6);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+    cairo_move_to(cr, cx - s * 0.34, cy + s * 0.02);
+    cairo_line_to(cr, cx - s * 0.06, cy + s * 0.30);
+    cairo_line_to(cr, cx + s * 0.38, cy - s * 0.26);
+    cairo_stroke(cr);
+    cairo_restore(cr);
 }
 
 static void apply_click_through(GtkWidget *w, gpointer data) {
@@ -156,22 +325,47 @@ static gboolean on_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer user_d
 
     if (app->state == STATE_RECORDING) {
         double t = app->anim_t;
-        double lvl = app->has_live_audio
+        double raw_lvl = app->has_live_audio
             ? app->target_level
-            : (app->demo_mode ? (0.58 + 0.24 * sin(t * 3.1) * cos(t * 1.7)) : 0.0);
-        double rate = (lvl > app->smooth_level) ? 0.42 : 0.14;
-        app->smooth_level += (lvl - app->smooth_level) * fmin(1.0, rate * dt * 60.0);
+            : (app->demo_mode ? (0.18 + 0.10 * sin(t * 3.1) * cos(t * 1.7)) : 0.0);
+
+        if (app->has_live_audio && raw_lvl < app->noise_floor + 0.025) {
+            app->noise_floor += (raw_lvl - app->noise_floor) * fmin(1.0, 2.0 * dt);
+            if (app->noise_floor < 0.008) app->noise_floor = 0.008;
+            if (app->noise_floor > 0.060) app->noise_floor = 0.060;
+        }
+        double gate = app->noise_floor * 1.6 + 0.008;
+        double excess = (raw_lvl > gate) ? (raw_lvl - gate) : 0.0;
+
+        if (excess > app->peak_ref)
+            app->peak_ref += (excess - app->peak_ref) * fmin(1.0, 6.0 * dt);
+        else
+            app->peak_ref += (0.22 - app->peak_ref) * fmin(1.0, 0.35 * dt);
+        if (app->peak_ref < 0.16) app->peak_ref = 0.16;
+        if (app->peak_ref > 0.70) app->peak_ref = 0.70;
+
+        double norm = (excess > 0.0) ? fmin(1.0, excess / app->peak_ref) : 0.0;
+        double voiced = (norm > 0.0) ? pow(norm, 0.58) : 0.0;
+
+        double rate = (voiced > app->smooth_level) ? 0.65 : 0.28;
+        app->smooth_level += (voiced - app->smooth_level) * fmin(1.0, rate * dt * 60.0);
+        if (voiced == 0.0 && app->smooth_level < 0.004) app->smooth_level = 0.0;
+
+        const double mid = (double)(NUM_BARS - 1) * 0.5;
         for (int i = 0; i < NUM_BARS; i++) {
-            double bell = sin(M_PI * (double)i / (double)(NUM_BARS - 1));
-            double dist = fabs((double)i - 9.0);
-            double ripple = 0.09 + 0.12 * (0.5 + 0.5 * sin(t * 4.2 - dist * 0.55));
-            double wave = 0.5 + 0.30 * sin(t * 9.5 + i * 0.72) + 0.20 * cos(t * 6.1 - dist * 0.85);
-            double energy = ripple + app->smooth_level * (0.55 + 0.75 * wave);
-            double target_h = 3.5 + 20.5 * (0.14 + 0.86 * bell) * fmin(1.0, energy);
-            double br = (target_h > app->bars[i]) ? 0.45 : 0.20;
+            double target_h = 3.0;
+            if (app->smooth_level > 0.004) {
+                double bell = sin(M_PI * (double)i / (double)(NUM_BARS - 1));
+                double dist = fabs((double)i - mid);
+                double wave = 0.45 + 0.35 * sin(t * 13.0 + i * 0.85) + 0.20 * cos(t * 8.3 - dist * 1.10);
+                double energy = app->smooth_level * (0.45 + 0.85 * wave);
+                target_h = 3.0 + 15.0 * (0.22 + 0.78 * bell) * fmin(1.0, energy);
+            }
+            double br = (target_h > app->bars[i]) ? 0.60 : 0.28;
             app->bars[i] += (target_h - app->bars[i]) * fmin(1.0, br * dt * 60.0);
-            if (app->bars[i] < 3.5) app->bars[i] = 3.5;
-            if (app->bars[i] > 24.0) app->bars[i] = 24.0;
+            if (target_h == 3.0 && app->bars[i] < 3.08) app->bars[i] = 3.0;
+            if (app->bars[i] < 3.0) app->bars[i] = 3.0;
+            if (app->bars[i] > 18.0) app->bars[i] = 18.0;
         }
     }
 
@@ -214,26 +408,28 @@ static gboolean on_hide_timeout(gpointer data) {
 }
 
 static void compute_pill_size(App *app, OverlayState st) {
+    app->pill_h = 30;
     if (st == STATE_RECORDING) {
-        app->pill_w = 156;
-        app->pill_h = 44;
+        app->pill_w = 126;
     } else if (st == STATE_ORGANIZING) {
-        app->pill_w = 158;
-        app->pill_h = 44;
+        int tw = 0, th = 0;
+        measure_text(app->area, "Sans", 13.0, "智能整理中", &tw, &th);
+        app->pill_w = (tw + 48 > 126) ? (tw + 48) : 126;
+    } else if (st == STATE_TOAST_UNDO) {
+        int w1 = 0, h1 = 0, key_w = 0, key_h = 0, w2 = 0, h2 = 0;
+        measure_text(app->area, "Sans", 12.0, "已整理，按", &w1, &h1);
+        measure_text(app->area, "Monospace Bold", 10.5, "Ctrl+Z", &key_w, &key_h);
+        measure_text(app->area, "Sans", 12.0, "恢复原文", &w2, &h2);
+        int kw = key_w + 10;
+        app->pill_w = 2 + 12 + 10 + 7 + w1 + 6 + kw + 6 + w2 + 14;
+    } else if (st == STATE_TOAST_UNDO_DONE) {
+        int tw = 0, th = 0;
+        measure_text(app->area, "Sans", 12.0, "已恢复原文", &tw, &th);
+        app->pill_w = 2 + 12 + 10 + 8 + tw + 14;
     } else {
-        int px = 12, tw = 0, th = 0;
-        gboolean mk = FALSE;
-        const char *txt = toast_text(st, &px, &mk);
-        PangoLayout *layout = make_layout(app->area, px, txt, mk);
-        pango_layout_get_pixel_size(layout, &tw, &th);
-        g_object_unref(layout);
-        if (st == STATE_TOAST_UNFOCUSED) {
-            app->pill_w = (tw + 36 > 224) ? (tw + 36) : 224;
-            app->pill_h = 44;
-        } else {
-            app->pill_w = (tw + 32 > 122) ? (tw + 32) : 122;
-            app->pill_h = 32;
-        }
+        int tw = 0, th = 0;
+        measure_text(app->area, "Sans", 12.0, "请点击输入框后再唤起语音", &tw, &th);
+        app->pill_w = 2 + 12 + 5 + 9 + tw + 14;
     }
 }
 
@@ -243,25 +439,29 @@ static void set_state(App *app, OverlayState st, guint auto_hide_ms) {
         hide_overlay(app, FALSE);
         return;
     }
+    refresh_theme(app, FALSE);
     gboolean was_hidden = (app->state == STATE_HIDDEN || !gtk_widget_get_visible(app->win));
     app->state = st;
     app->hiding = FALSE;
     if (st == STATE_RECORDING && was_hidden) {
+        app->has_live_audio = FALSE;
+        app->noise_floor = 0.020;
+        app->peak_ref = 0.22;
         app->smooth_level = app->demo_mode ? 0.68 : 0.0;
         app->target_level = 0.0;
         for (int i = 0; i < NUM_BARS; i++) {
             if (app->demo_mode) {
                 double bell = sin(M_PI * (double)i / (double)(NUM_BARS - 1));
                 double wv = 0.68 + 0.30 * sin(i * 0.78);
-                app->bars[i] = fmax(3.5, fmin(24.0, 3.5 + 20.5 * (0.14 + 0.86 * bell) * wv));
+                app->bars[i] = fmax(3.0, fmin(18.0, 3.0 + 15.0 * (0.14 + 0.86 * bell) * wv));
             } else {
-                app->bars[i] = 3.5;
+                app->bars[i] = 3.0;
             }
         }
     }
     compute_pill_size(app, st);
-    int total_w = app->pill_w + 2 * SHADOW_MARGIN;
-    int total_h = app->pill_h + 2 * SHADOW_MARGIN;
+    int total_w = app->pill_w + 2 * FRAME_MARGIN;
+    int total_h = app->pill_h + 2 * FRAME_MARGIN;
     gtk_widget_set_size_request(app->area, total_w, total_h);
     gtk_window_set_default_size(GTK_WINDOW(app->win), total_w, total_h);
     gtk_widget_queue_resize(app->win);
@@ -284,23 +484,6 @@ static void set_state(App *app, OverlayState st, guint auto_hide_ms) {
         app->hide_timer_id = g_timeout_add(auto_hide_ms, on_hide_timeout, app);
 }
 
-static void draw_png_scaled(cairo_t *cr, cairo_surface_t *img, double cx, double cy,
-                            double target_h, double angle, double scale, double alpha) {
-    if (!img || cairo_surface_status(img) != CAIRO_STATUS_SUCCESS) return;
-    double iw = (double)cairo_image_surface_get_width(img);
-    double ih = (double)cairo_image_surface_get_height(img);
-    if (iw <= 0.0 || ih <= 0.0) return;
-    double s = (target_h / ih) * scale;
-    cairo_save(cr);
-    cairo_translate(cr, cx, cy);
-    if (angle != 0.0) cairo_rotate(cr, angle);
-    cairo_scale(cr, s, s);
-    cairo_set_source_surface(cr, img, -iw * 0.5, -ih * 0.5);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
-    cairo_paint_with_alpha(cr, alpha);
-    cairo_restore(cr);
-}
-
 static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data) {
     (void)area;
     App *app = data;
@@ -310,96 +493,98 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gp
     cairo_restore(cr);
     if (app->state == STATE_HIDDEN || app->alpha <= 0.001) return;
 
+    const ThemeColors *th = &app->theme;
     double a = app->alpha;
-    double pw = (double)app->pill_w, ph = (double)app->pill_h, r = ph * 0.5;
-    double px = ((double)width - pw) * 0.5;
-    double py = ((double)height - ph) * 0.5 + (1.0 - a) * 4.0;
+    double pw = (double)app->pill_w;
+    double ph = (double)app->pill_h;
+    double px = floor(((double)width - pw) * 0.5 + 0.5);
+    double py = floor(((double)height - ph) * 0.5 + (1.0 - a) * 3.0 + 0.5);
     double cy = py + ph * 0.5;
 
-    static const struct { double dy, sp, op; } sh[4] = {
-        { 4.5, 4.0, 0.05 }, { 3.2, 2.5, 0.09 }, { 2.0, 1.3, 0.14 }, { 1.0, 0.5, 0.18 }
-    };
-    for (int i = 0; i < 4; i++) {
-        double s = sh[i].sp;
-        rounded_rect(cr, px - s, py + sh[i].dy - s * 0.5, pw + 2.0 * s, ph + 2.0 * s, r + s);
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, sh[i].op * a);
-        cairo_fill(cr);
-    }
+    // Flat pure-black sharp container + 1px #242424 frame + 2px left theme accent bar
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, a);
+    cairo_rectangle(cr, px, py, pw, ph);
+    cairo_fill(cr);
 
-    rounded_rect(cr, px, py, pw, ph, r);
-    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.96 * a);
+    cairo_set_source_rgba(cr, 0.141, 0.141, 0.141, a);
+    cairo_set_line_width(cr, 1.0);
+    cairo_rectangle(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0);
+    cairo_stroke(cr);
+
+    cairo_set_source_rgba(cr, th->accent.r, th->accent.g, th->accent.b, a);
+    cairo_rectangle(cr, px, py, 2.0, ph);
     cairo_fill(cr);
 
     if (app->state == STATE_RECORDING) {
-        double bar_w = 3.0, step = 6.5, span = (NUM_BARS - 1) * step + bar_w;
-        double sx = px + (pw - span) * 0.5;
-        cairo_pattern_t *grad = cairo_pattern_create_linear(sx, cy, sx + span, cy);
-        cairo_pattern_add_color_stop_rgba(grad, 0.0, 0.133, 0.827, 0.933, a);
-        cairo_pattern_add_color_stop_rgba(grad, 0.5, 0.220, 0.741, 0.973, a);
-        cairo_pattern_add_color_stop_rgba(grad, 1.0, 0.357, 0.549, 1.000, a);
-        cairo_set_source(cr, grad);
+        cairo_set_source_rgba(cr, th->rec.r, th->rec.g, th->rec.b, a);
+        cairo_rectangle(cr, px + 12.0, floor(cy - 2.5 + 0.5), 5.0, 5.0);
+        cairo_fill(cr);
+
+        const double bar_w = 3.0;
+        const double step = 6.5;
+        const double sx = px + 29.0;
         for (int i = 0; i < NUM_BARS; i++) {
-            double h = app->bars[i];
-            rounded_rect(cr, sx + i * step, cy - h * 0.5, bar_w, h, bar_w * 0.5);
+            gboolean is_inner = (i >= 2 && i <= NUM_BARS - 3);
+            Rgb col = is_inner ? th->accent : th->accent_dim;
+            cairo_set_source_rgba(cr, col.r, col.g, col.b, 0.95 * a);
+            double bh = floor(app->bars[i] + 0.5);
+            double bx = floor(sx + (double)i * step + 0.5);
+            double by = floor(cy - bh * 0.5 + 0.5);
+            cairo_rectangle(cr, bx, by, bar_w, bh);
             cairo_fill(cr);
         }
-        cairo_pattern_destroy(grad);
     } else if (app->state == STATE_ORGANIZING) {
-        double t = app->anim_t;
-        int tw = 0, th = 0;
-        PangoLayout *layout = make_layout(app->area, 13, "智能整理中", FALSE);
-        pango_layout_get_pixel_size(layout, &tw, &th);
-        double icon_w = 24.0, gap = 8.0, total = icon_w + gap + (double)tw;
-        double x0 = px + (pw - total) * 0.5;
-        double float_y = sin(t * 3.2) * 1.4, rock = sin(t * 2.4) * 0.08;
-        double pulse = 0.5 + 0.5 * sin(t * 5.0);
-        draw_png_scaled(cr, app->feather_png, x0 + 9.5, cy + float_y, 20.0, rock, 1.0, a);
-        draw_png_scaled(cr, app->star_png, x0 + 19.5, cy - 6.5 + float_y * 0.4,
-                        11.0, 0.0, 0.78 + 0.28 * pulse, (0.60 + 0.40 * pulse) * a);
-        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.85 * a);
-        cairo_move_to(cr, x0 + icon_w + gap, cy - (double)th * 0.5);
-        pango_cairo_show_layout(cr, layout);
-        g_object_unref(layout);
+        double cy_txt = cy - 1.0;
+        draw_pixel_matrix(cr, px + 19.5, cy_txt, th, app->anim_t, a);
+        draw_text_at(cr, app->area, "Sans", 13.0, "智能整理中", px + 34.0, cy_txt, th->fg, 0.95 * a);
 
+        double rail_x = px + 2.0;
+        double rail_y = py + ph - 2.0;
+        double rail_w = pw - 3.0;
         cairo_save(cr);
-        rounded_rect(cr, px + 1.0, py + 1.0, pw - 2.0, ph - 2.0, r - 1.0);
+        cairo_rectangle(cr, rail_x, rail_y, rail_w, 2.0);
         cairo_clip(cr);
-        double sweep = fmod(t, 1.8) / 1.8;
-        double sx = px - 44.0 + sweep * (pw + 88.0);
-        cairo_pattern_t *shimmer = cairo_pattern_create_linear(sx - 24.0, py, sx + 24.0, py + ph);
-        cairo_pattern_add_color_stop_rgba(shimmer, 0.0, 1.0, 1.0, 1.0, 0.0);
-        cairo_pattern_add_color_stop_rgba(shimmer, 0.5, 1.0, 1.0, 1.0, 0.14 * a);
-        cairo_pattern_add_color_stop_rgba(shimmer, 1.0, 1.0, 1.0, 1.0, 0.0);
-        cairo_set_source(cr, shimmer);
-        cairo_paint(cr);
-        cairo_pattern_destroy(shimmer);
-        cairo_restore(cr);
-    } else {
-        int px_sz = 12, tw = 0, th = 0;
-        gboolean mk = FALSE;
-        const char *txt = toast_text(app->state, &px_sz, &mk);
-        PangoLayout *layout = make_layout(app->area, px_sz, txt, mk);
-        pango_layout_get_pixel_size(layout, &tw, &th);
-        double tx = px + (pw - (double)tw) * 0.5, ty = cy - (double)th * 0.5;
-        if (mk && a < 0.999) {
-            cairo_push_group(cr);
-            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
-            cairo_move_to(cr, tx, ty);
-            pango_cairo_show_layout(cr, layout);
-            cairo_pop_group_to_source(cr);
-            cairo_paint_with_alpha(cr, a);
-        } else {
-            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, mk ? 1.0 : 0.85 * a);
-            cairo_move_to(cr, tx, ty);
-            pango_cairo_show_layout(cr, layout);
-        }
-        g_object_unref(layout);
-    }
 
-    rounded_rect(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, r - 0.5);
-    cairo_set_source_rgba(cr, 0.243, 0.243, 0.243, a);
-    cairo_set_line_width(cr, 1.0);
-    cairo_stroke(cr);
+        cairo_set_source_rgba(cr, th->rail_bg.r, th->rail_bg.g, th->rail_bg.b, a);
+        cairo_rectangle(cr, rail_x, rail_y, rail_w, 2.0);
+        cairo_fill(cr);
+
+        const double sweep_w = 34.0;
+        double phase = fmod(app->anim_t * 0.85, 1.0);
+        if (phase < 0.0) phase += 1.0;
+        double sweep_x = (rail_x - sweep_w) + phase * (rail_w + sweep_w);
+        cairo_set_source_rgba(cr, th->accent.r, th->accent.g, th->accent.b, a);
+        cairo_rectangle(cr, sweep_x, rail_y, sweep_w, 2.0);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    } else if (app->state == STATE_TOAST_UNDO) {
+        int w1 = 0, h1 = 0, key_w = 0, key_h = 0;
+        measure_text(app->area, "Sans", 12.0, "已整理，按", &w1, &h1);
+        measure_text(app->area, "Monospace Bold", 10.5, "Ctrl+Z", &key_w, &key_h);
+
+        draw_undo_glyph(cr, px + 18.0, cy, th->accent, a);
+        draw_text_at(cr, app->area, "Sans", 12.0, "已整理，按", px + 31.0, cy, th->fg, 0.95 * a);
+
+        double kx = floor(px + 31.0 + (double)w1 + 6.0 + 0.5);
+        double kw = (double)(key_w + 10);
+        double kh = 18.0;
+        double ky = floor(cy - kh * 0.5 + 0.5);
+        cairo_set_source_rgba(cr, th->accent.r, th->accent.g, th->accent.b, a);
+        cairo_rectangle(cr, kx, ky, kw, kh);
+        cairo_fill(cr);
+
+        draw_text_at(cr, app->area, "Monospace Bold", 10.5, "Ctrl+Z",
+                     kx + (kw - (double)key_w) * 0.5, cy, th->key_fg, a);
+        draw_text_at(cr, app->area, "Sans", 12.0, "恢复原文", kx + kw + 6.0, cy, th->fg_muted, 0.95 * a);
+    } else if (app->state == STATE_TOAST_UNDO_DONE) {
+        draw_check_glyph(cr, px + 18.0, cy, th->accent, a);
+        draw_text_at(cr, app->area, "Sans", 12.0, "已恢复原文", px + 32.0, cy, th->fg, 0.95 * a);
+    } else {
+        cairo_set_source_rgba(cr, th->rec.r, th->rec.g, th->rec.b, a);
+        cairo_rectangle(cr, px + 14.0, floor(cy - 2.5 + 0.5), 5.0, 5.0);
+        cairo_fill(cr);
+        draw_text_at(cr, app->area, "Sans", 12.0, "请点击输入框后再唤起语音", px + 28.0, cy, th->fg, 0.95 * a);
+    }
 }
 
 static void apply_named_state(App *app, const char *name) {
@@ -496,6 +681,14 @@ static gboolean on_unix_signal(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static gboolean on_reload_theme_signal(gpointer data) {
+    App *app = data;
+    refresh_theme(app, TRUE);
+    if (app->area && gtk_widget_get_visible(app->win))
+        gtk_widget_queue_draw(app->area);
+    return G_SOURCE_CONTINUE;
+}
+
 int main(int argc, char **argv) {
     const char *demo = g_getenv("DOUBAO_OVERLAY_DEMO");
     for (int i = 1; i < argc; i++) {
@@ -507,16 +700,10 @@ int main(int argc, char **argv) {
     App app = {0};
     app.loop = g_main_loop_new(NULL, FALSE);
     app.demo_mode = (demo && *demo);
-    for (int i = 0; i < NUM_BARS; i++) app.bars[i] = 3.5;
-
-    char *p1 = g_build_filename(g_get_home_dir(), ".local", "share", "doubao-ime-linux",
-                                "assets", "organize_feather.png", NULL);
-    char *p2 = g_build_filename(g_get_home_dir(), ".local", "share", "doubao-ime-linux",
-                                "assets", "organize_star.png", NULL);
-    app.feather_png = cairo_image_surface_create_from_png(p1);
-    app.star_png = cairo_image_surface_create_from_png(p2);
-    g_free(p1);
-    g_free(p2);
+    app.noise_floor = 0.020;
+    app.peak_ref = 0.22;
+    for (int i = 0; i < NUM_BARS; i++) app.bars[i] = 3.0;
+    refresh_theme(&app, TRUE);
 
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
@@ -550,6 +737,7 @@ int main(int argc, char **argv) {
 
     g_unix_signal_add(SIGTERM, on_unix_signal, &app);
     g_unix_signal_add(SIGINT, on_unix_signal, &app);
+    g_unix_signal_add(SIGUSR1, on_reload_theme_signal, &app);
 
     if (app.demo_mode) {
         apply_named_state(&app, demo);
@@ -565,8 +753,6 @@ int main(int argc, char **argv) {
     cancel_hide_timer(&app);
     stop_tick(&app);
     if (app.bus_owner_id) g_bus_unown_name(app.bus_owner_id);
-    if (app.feather_png) cairo_surface_destroy(app.feather_png);
-    if (app.star_png) cairo_surface_destroy(app.star_png);
     gtk_window_destroy(GTK_WINDOW(app.win));
     g_main_loop_unref(app.loop);
     return 0;
