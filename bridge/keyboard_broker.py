@@ -15,6 +15,13 @@ MAX_LOG_BYTES = 20 * 1024 * 1024
 CUSTOM_PHRASE_PATH = Path.home() / '.config/doubao-ime/custom_phrase.txt'
 LEARNING_PATH = Path.home() / '.config/doubao-ime/user_learning.json'
 DEFAULT_PHRASES = {'tuoyaruou': '脱亚入欧', 'tyro': '脱亚入欧', 'tuyarugou': '涂鸦入钩'}
+_PUNC_CHARS = frozenset('，。！？：；、,.!?:;()（）[]【】""\'\' ')
+
+
+def _is_learnable_word(text: str) -> bool:
+    return (bool(text)
+            and not any(c in _PUNC_CHARS for c in text)
+            and any('\u4e00' <= c <= '\u9fff' or c.isalnum() for c in text))
 
 
 def enforce_headless_config(cfg_file: Path) -> bool:
@@ -132,21 +139,25 @@ class UserLearner:
 
     def _on_commit(self, commit: str, preedit_used: str, transact_fn):
         if not commit:
+            self.pending_fix = None
             return
         now = time.monotonic()
-        if self.pending_fix and (now - self.pending_fix[3]) <= 8.0 and commit != self.pending_fix[2]:
+        if self.pending_fix and (now - self.pending_fix[3]) <= 8.0:
             ctx_t, fix_pe, wrong, _ = self.pending_fix
-            if pe := (fix_pe or preedit_used):
-                self._adjust(ctx_t, pe, wrong, 'demote', 3)
-                self._adjust(ctx_t, pe, commit, 'boost', 3)
+            if (commit != wrong and preedit_used and preedit_used == fix_pe
+                    and preedit_used.isascii() and preedit_used.isalpha()
+                    and _is_learnable_word(commit) and _is_learnable_word(wrong)
+                    and len(commit) == len(wrong)):
+                self._adjust(ctx_t, preedit_used, wrong, 'demote', 3)
+                self._adjust(ctx_t, preedit_used, commit, 'boost', 3)
                 self.save()
-            mp = json.dumps({
-                'trace_id': f'linux-{int(time.time() * 1000)}', 'app_name': 'obric-ime-windows',
-                'src_text': ctx_t + wrong, 'dst_text': ctx_t + commit,
-                'debug_reason': 'keyboard_backspace_correction',
-            }, ensure_ascii=False)
-            with suppress(Exception):
-                transact_fn('U ' + mp.encode('utf-8').hex())
+                mp = json.dumps({
+                    'trace_id': f'linux-{int(time.time() * 1000)}', 'app_name': 'obric-ime-windows',
+                    'src_text': ctx_t + wrong, 'dst_text': ctx_t + commit,
+                    'debug_reason': 'keyboard_backspace_correction',
+                }, ensure_ascii=False)
+                with suppress(Exception):
+                    transact_fn('U ' + mp.encode('utf-8').hex())
         self.pending_fix = None
         self.prev_ctx_tail, self.last_commit, self.last_preedit, self.last_commit_time = (
             self.last_ctx_tail, commit, preedit_used, now
@@ -154,16 +165,25 @@ class UserLearner:
         self.last_ctx_tail = (self.last_ctx_tail + commit)[-6:]
 
     def dispatch(self, text: str, transact_fn):
-        if text in ('F', 'R'): self.clear_active(); return transact_fn(text)
+        if text in ('F', 'R'):
+            self.clear_active(); self.pending_fix = None; return transact_fn(text)
         if text == 'I' or text.startswith('U '): return transact_fn(text)
         if text == 'P': return self.rank(transact_fn('P'))
         if text.startswith('C '):
             _, hb, _, reason = text.split(' ', 3)
             before = '' if hb == '-' else bytes.fromhex(hb).decode('utf-8', 'ignore')
             now = time.monotonic()
-            if self.last_commit and (now - self.last_commit_time) <= 8.0 and not before.endswith(self.last_commit):
-                if reason == 'backspace' or (self.prev_ctx_tail and before.endswith(self.prev_ctx_tail)):
-                    self.pending_fix = (self.prev_ctx_tail, self.last_preedit, self.last_commit, now)
+            if reason == 'focus_in':
+                self.pending_fix = None
+            elif (reason == 'backspace' and self.last_commit and self.last_preedit
+                  and self.last_preedit.isascii() and self.last_preedit.isalpha()
+                  and _is_learnable_word(self.last_commit)
+                  and (now - self.last_commit_time) <= 8.0
+                  and not before.endswith(self.last_commit)
+                  and (not self.prev_ctx_tail or before == '' or before.endswith(self.prev_ctx_tail))):
+                self.pending_fix = (self.prev_ctx_tail, self.last_preedit, self.last_commit, now)
+            elif reason == 'backspace':
+                self.pending_fix = None
             self.last_ctx_tail = before[-6:]
             return transact_fn(text)
         if text.startswith('D '):
